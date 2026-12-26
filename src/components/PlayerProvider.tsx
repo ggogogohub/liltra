@@ -6,7 +6,6 @@ import {
   useCallback,
   useContext,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -26,12 +25,19 @@ const LEGACY_PREFIX = "ultra.";
 const MAX_RECENT = 40;
 
 // Minimal typings for the parts of the YouTube IFrame Player API used here.
+interface YTLoadArgs {
+  videoId: string;
+  startSeconds?: number;
+}
 interface YTPlayer {
   playVideo: () => void;
   pauseVideo: () => void;
   seekTo: (seconds: number, allowSeekAhead: boolean) => void;
   getCurrentTime: () => number;
   getDuration: () => number;
+  loadVideoById: (args: YTLoadArgs) => void;
+  cueVideoById: (args: YTLoadArgs) => void;
+  stopVideo: () => void;
   destroy: () => void;
 }
 interface YTEvent {
@@ -39,7 +45,7 @@ interface YTEvent {
   data: number;
 }
 interface YTOptions {
-  videoId: string;
+  videoId?: string;
   playerVars?: Record<string, string | number>;
   events?: {
     onReady?: (event: YTEvent) => void;
@@ -74,10 +80,6 @@ function loadYouTubeApi(): Promise<void> {
   }
   return ytApiPromise;
 }
-
-// Layout effects run inside the tap that caused the render, which is what lets iOS start media with sound.
-// useLayoutEffect does nothing on the server, so fall back to useEffect there to keep hydration quiet.
-const useGestureEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 function isTouchDevice(): boolean {
   return typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
@@ -166,8 +168,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const [recent, setRecent] = useState<Track[]>([]);
   const [videoShowing, setVideoShowing] = useState(false);
   const [embedActive, setEmbedActive] = useState(false);
-  // Bumped on every embed start so a retry of the same track still rebuilds the iframe.
-  const [embedRun, setEmbedRun] = useState(0);
   const [embedLyrics, setEmbedLyrics] = useState<Lyrics | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -177,8 +177,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const ytPlayerRef = useRef<YTPlayer | null>(null);
   const embedPollRef = useRef<number | null>(null);
   const embedGiveUpRef = useRef<number | null>(null);
-  const embedStartRef = useRef(0);
-  const embedAutoplayRef = useRef(true);
+  const ytReadyRef = useRef(false);
+  const ytCreatingRef = useRef(false);
+  // A track asked for before the player finished loading; applied in onReady.
+  const embedPendingRef = useRef<{ videoId: string; startAt: number; autoplay: boolean } | null>(null);
+  const handleEndedRef = useRef<() => void>(() => {});
   const loadTokenRef = useRef(0);
   // "audio" or "video": which element the last load/switching action targeted.
   const sourceRef = useRef<Mode>("audio");
@@ -196,7 +199,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const destroyEmbed = useCallback(() => {
+  const stopEmbedTimers = useCallback(() => {
     if (embedPollRef.current !== null) {
       window.clearInterval(embedPollRef.current);
       embedPollRef.current = null;
@@ -205,15 +208,22 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       window.clearTimeout(embedGiveUpRef.current);
       embedGiveUpRef.current = null;
     }
+  }, []);
+
+  // Leaves embed mode but keeps the player alive so the next tap can start a video without loading anything.
+  const destroyEmbed = useCallback(() => {
+    stopEmbedTimers();
+    embedPendingRef.current = null;
     const player = ytPlayerRef.current;
-    ytPlayerRef.current = null;
-    try {
-      player?.destroy();
-    } catch {
-      // The iframe is already gone with its React wrapper.
+    if (ytReadyRef.current) {
+      try {
+        player?.stopVideo();
+      } catch {
+        // Player iframe not ready yet; the pending load was cleared above.
+      }
     }
     setEmbedActive(false);
-  }, []);
+  }, [stopEmbedTimers]);
 
   const addRecent = useCallback((track: Track) => {
     setRecent((prev) => [track, ...prev.filter((t) => t.id !== track.id)].slice(0, MAX_RECENT));
@@ -328,21 +338,132 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     [destroyHls],
   );
 
+  // iOS only starts media with sound while the tap that caused it is still being handled, so the embed player
+  // is created ahead of time (pre-warmed on phones) and started with loadVideoById inside the tap itself.
+  const ensureEmbedPlayer = useCallback(() => {
+    if (ytPlayerRef.current || ytCreatingRef.current) return;
+    const wrapper = embedHostRef.current;
+    if (!wrapper) return;
+    ytCreatingRef.current = true;
+    void loadYouTubeApi()
+      .then(() => {
+        const api = (window as YTWindow).YT;
+        if (!api || ytPlayerRef.current) return;
+        // The IFrame API swaps the element it is given for an iframe, so the element is created here and React never owns it.
+        const host = document.createElement("div");
+        wrapper.replaceChildren(host);
+        ytPlayerRef.current = new api.Player(host, {
+          playerVars: { autoplay: 0, playsinline: 1, rel: 0, modestbranding: 1, origin: window.location.origin },
+          events: {
+            onReady: (event) => {
+              const player = event.target;
+              ytPlayerRef.current = player;
+              ytReadyRef.current = true;
+              const total = player.getDuration();
+              if (Number.isFinite(total) && total > 0) setDuration(total);
+              const pending = embedPendingRef.current;
+              embedPendingRef.current = null;
+              if (pending && stateRef.current.embedActive) {
+                const startSeconds = Math.max(0, pending.startAt);
+                if (pending.autoplay) {
+                  player.loadVideoById({ videoId: pending.videoId, startSeconds });
+                  embedGiveUpRef.current = window.setTimeout(() => {
+                    if (!stateRef.current.playing) setLoading(false);
+                  }, 4000);
+                } else {
+                  player.cueVideoById({ videoId: pending.videoId, startSeconds });
+                  switchingRef.current = false;
+                  setLoading(false);
+                }
+              }
+            },
+            onStateChange: (event) => {
+              if (event.data === 1) {
+                switchingRef.current = false;
+                setLoading(false);
+                setPlaying(true);
+                setError(null);
+                if (embedGiveUpRef.current !== null) {
+                  window.clearTimeout(embedGiveUpRef.current);
+                  embedGiveUpRef.current = null;
+                }
+                if (embedPollRef.current === null) {
+                  embedPollRef.current = window.setInterval(() => {
+                    const active = ytPlayerRef.current;
+                    if (!active) return;
+                    setTime(active.getCurrentTime());
+                    const total = active.getDuration();
+                    if (Number.isFinite(total) && total > 0) setDuration(total);
+                  }, 500);
+                }
+              } else if (event.data === 2) {
+                setPlaying(false);
+              } else if (event.data === 0) {
+                setPlaying(false);
+                handleEndedRef.current();
+              }
+            },
+            onError: (event) => {
+              stopEmbedTimers();
+              switchingRef.current = false;
+              setLoading(false);
+              setPlaying(false);
+              setError(
+                event.data === 101 || event.data === 150
+                  ? "The owner of this video does not allow playback outside YouTube. Try another track."
+                  : "YouTube could not play this video here. Try another track.",
+              );
+            },
+          },
+        });
+      })
+      .catch((err: unknown) => {
+        if (stateRef.current.embedActive) {
+          switchingRef.current = false;
+          setLoading(false);
+          setError(err instanceof Error ? err.message : "YouTube player could not load.");
+        }
+      })
+      .finally(() => {
+        ytCreatingRef.current = false;
+      });
+  }, [stopEmbedTimers]);
+
   // YouTube's relay is refused for some videos depending on the server's network; YouTube's own embedded
   // player runs on the listener's connection instead, the same way YouTube's site and apps play them.
   const startEmbed = useCallback(
-    (startAt: number, autoplay: boolean) => {
-      embedStartRef.current = startAt;
-      embedAutoplayRef.current = autoplay;
+    (trackId: string, startAt: number, autoplay: boolean) => {
       switchingRef.current = true;
       setLoading(true);
       setPlaying(false);
       setTime(startAt);
       setDuration(0);
       setEmbedActive(true);
-      setEmbedRun((n) => n + 1);
+      const startSeconds = Math.max(0, startAt);
+      const player = ytPlayerRef.current;
+      if (player && ytReadyRef.current) {
+        embedPendingRef.current = null;
+        stopEmbedTimers();
+        try {
+          if (autoplay) {
+            player.loadVideoById({ videoId: trackId, startSeconds });
+            embedGiveUpRef.current = window.setTimeout(() => {
+              if (!stateRef.current.playing) setLoading(false);
+            }, 4000);
+          } else {
+            player.cueVideoById({ videoId: trackId, startSeconds });
+            switchingRef.current = false;
+            setLoading(false);
+          }
+        } catch {
+          embedPendingRef.current = { videoId: trackId, startAt, autoplay };
+        }
+        return;
+      }
+      embedPendingRef.current = { videoId: trackId, startAt, autoplay };
+      ensureEmbedPlayer();
     },
-    [],
+    [ensureEmbedPlayer, stopEmbedTimers],
   );
 
   const loadTrack = useCallback(
@@ -378,7 +499,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       // Phones get YouTube's player first, created inside the tap itself: iOS only lets media start
       // with sound while the user gesture is still active, so waiting for the relay first costs a tap.
       const touch = isTouchDevice();
-      if (touch) startEmbed(startAt, autoplay);
+      if (touch) startEmbed(track.id, startAt, autoplay);
 
       let res: Response | null = null;
       let data: (PlayerResponse & { error?: string }) | null = null;
@@ -403,7 +524,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         return;
       }
       if (!res || res.status >= 500) {
-        if (!touch) startEmbed(startAt, autoplay);
+        if (!touch) startEmbed(track.id, startAt, autoplay);
         // Lyrics come straight from LRCLIB, so they still work when the relay is blocked.
         void fetch(`/api/lyrics?title=${encodeURIComponent(track.title)}&author=${encodeURIComponent(track.author)}`)
           .then((lyricsRes) => (lyricsRes.ok ? (lyricsRes.json() as Promise<{ lyrics: Lyrics }>) : null))
@@ -689,8 +810,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setLiked(readList(LIKED_KEY));
     setRecent(readList(RECENT_KEY));
 
-    // Phones start the YouTube player inside the tap, so its API script is fetched ahead of time.
-    if (isTouchDevice()) void loadYouTubeApi().catch(() => {});
+    // Phones start the YouTube player inside the tap, so the player is built ahead of time.
+    if (isTouchDevice()) ensureEmbedPlayer();
 
     return () => {
       audio.pause();
@@ -791,125 +912,24 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     nextRef.current();
   };
 
-  // Mount YouTube's embed player inside the Now playing stage whenever the relay is unavailable.
-  useGestureEffect(() => {
-    if (!embedActive || !current) return;
-    const wrapper = embedHostRef.current;
-    if (!wrapper) return;
-    // The IFrame API swaps the element it is given for an iframe, so the element is created here and React never owns it.
-    const host = document.createElement("div");
-    wrapper.appendChild(host);
-    let cancelled = false;
-    const startAt = embedStartRef.current;
-    const autoplay = embedAutoplayRef.current;
-
-    const stopPolling = () => {
-      if (embedPollRef.current !== null) {
-        window.clearInterval(embedPollRef.current);
-        embedPollRef.current = null;
-      }
-      if (embedGiveUpRef.current !== null) {
-        window.clearTimeout(embedGiveUpRef.current);
-        embedGiveUpRef.current = null;
-      }
-    };
-
-    void loadYouTubeApi()
-      .then(() => {
-        if (cancelled) return;
-        const api = (window as YTWindow).YT;
-        if (!api) return;
-        const player = new api.Player(host, {
-          videoId: current.id,
-          playerVars: {
-            autoplay: autoplay ? 1 : 0,
-            playsinline: 1,
-            rel: 0,
-            modestbranding: 1,
-            start: Math.max(0, Math.floor(startAt)),
-            origin: window.location.origin,
-          },
-          events: {
-            onReady: (event) => {
-              if (cancelled) return;
-              ytPlayerRef.current = event.target;
-              const total = event.target.getDuration();
-              if (Number.isFinite(total) && total > 0) setDuration(total);
-              if (autoplay) {
-                event.target.playVideo();
-                // Autoplay can be refused without a fresh gesture; drop the spinner so the play button is usable.
-                embedGiveUpRef.current = window.setTimeout(() => {
-                  if (!stateRef.current.playing) setLoading(false);
-                }, 4000);
-              } else {
-                switchingRef.current = false;
-                setLoading(false);
-              }
-            },
-            onStateChange: (event) => {
-              if (cancelled) return;
-              if (event.data === 1) {
-                switchingRef.current = false;
-                setLoading(false);
-                setPlaying(true);
-                setError(null);
-                if (embedGiveUpRef.current !== null) {
-                  window.clearTimeout(embedGiveUpRef.current);
-                  embedGiveUpRef.current = null;
-                }
-                if (embedPollRef.current === null) {
-                  embedPollRef.current = window.setInterval(() => {
-                    const active = ytPlayerRef.current;
-                    if (!active) return;
-                    setTime(active.getCurrentTime());
-                    const total = active.getDuration();
-                    if (Number.isFinite(total) && total > 0) setDuration(total);
-                  }, 500);
-                }
-              } else if (event.data === 2) {
-                setPlaying(false);
-              } else if (event.data === 0) {
-                setPlaying(false);
-                handleEnded();
-              }
-            },
-            onError: (event) => {
-              if (cancelled) return;
-              stopPolling();
-              switchingRef.current = false;
-              setLoading(false);
-              setPlaying(false);
-              setError(
-                event.data === 101 || event.data === 150
-                  ? "The owner of this video does not allow playback outside YouTube. Try another track."
-                  : "YouTube could not play this video here. Try another track.",
-              );
-            },
-          },
-        });
-        ytPlayerRef.current = player;
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return;
-        switchingRef.current = false;
-        setLoading(false);
-        setError(err instanceof Error ? err.message : "YouTube player could not load.");
-      });
-
+  // The embed player lives as long as the provider; leaving the page tears the iframe down.
+  useEffect(() => {
     return () => {
-      cancelled = true;
-      stopPolling();
+      stopEmbedTimers();
       const player = ytPlayerRef.current;
       ytPlayerRef.current = null;
+      ytReadyRef.current = false;
       try {
         player?.destroy();
       } catch {
-        // Already torn down by loadTrack.
+        // Already gone with the page.
       }
-      wrapper.replaceChildren();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [embedActive, current, embedRun]);
+  }, [stopEmbedTimers]);
+
+  useEffect(() => {
+    handleEndedRef.current = handleEnded;
+  }, [handleEnded]);
 
   // Persist library state.
   useEffect(() => writeList(LIKED_KEY, liked), [liked]);

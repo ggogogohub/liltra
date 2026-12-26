@@ -118,7 +118,7 @@ export function NowPlaying() {
             onClick={() => actions.toggle()}
             aria-label={current ? `${current.title} video` : "Video"}
           />
-          <div className="now-embed" data-liltra-embed="true" ref={embedHostRef} hidden={!embedActive} />
+          <div className="now-embed" data-liltra-embed="true" ref={embedHostRef} />
         </div>
 
         <div className="now-meta">
