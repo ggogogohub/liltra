@@ -233,10 +233,24 @@ export async function searchVideos(query: string, limit = 28): Promise<Track[]> 
 /**
  * YouTube's own watch-next suggestions for a track — the same related list its apps turn into
  * autoplay/radio. Powers both the "similar next" continuation and the personalised home shelf.
+ * YouTube gates datacenter IPs per client as well as per address, so — like resolvePlayer —
+ * this walks several clients and takes the first list that comes back.
  */
+const RELATED_CLIENTS: ClientDef[] = [ANDROID_VR, IOS_APP, ANDROID_APP, IOS_PRODUCER];
+
 export async function getRelated(videoId: string): Promise<Track[]> {
-  const data = await innertube("next", { context: ANDROID_VR.context, videoId, racyCheckOk: true }, ANDROID_VR);
-  return parseFeed(data, 24).filter((track) => track.id !== videoId);
+  const failures: string[] = [];
+  for (const client of RELATED_CLIENTS) {
+    try {
+      const data = await innertube("next", { context: client.context, videoId, racyCheckOk: true }, client);
+      const tracks = parseFeed(data, 24).filter((track) => track.id !== videoId);
+      if (tracks.length > 0) return tracks;
+      failures.push(`${client.name}: no related tracks`);
+    } catch (error) {
+      failures.push(`${client.name}: ${error instanceof Error ? error.message : "request failed"}`);
+    }
+  }
+  throw new Error(failures.join(" / ") || "Related tracks unavailable.");
 }
 
 // MARK: player resolution
