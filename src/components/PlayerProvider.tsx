@@ -24,6 +24,10 @@ const MODE_KEY = "liltra.mode.v1";
 const LEGACY_PREFIX = "ultra.";
 const MAX_RECENT = 40;
 
+// While a track is stuck on the YouTube embed (which iOS suspends in the background), the relay is retried
+// on this schedule; the moment it answers, playback hands over to the media element at the same position.
+const RELAY_RETRY_DELAYS_MS = [6000, 12000, 20000, 30000];
+
 // Minimal typings for the parts of the YouTube IFrame Player API used here.
 interface YTLoadArgs {
   videoId: string;
@@ -206,6 +210,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   // Timestamp captured when leaving one element for the other, applied once the new element is ready.
   const resumeAtRef = useRef(0);
   const switchingRef = useRef(false);
+  const relayRetryRef = useRef<number | null>(null);
+  // True after the screen-lock handover dropped video to the audio stream, so foregrounding can restore video.
+  const bgDroppedRef = useRef(false);
 
   const stateRef = useRef({ mode, queue, current, meta, playing, shuffle, repeat, time, error, loading, duration, embedActive });
   stateRef.current = { mode, queue, current, meta, playing, shuffle, repeat, time, error, loading, duration, embedActive };
@@ -228,9 +235,17 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const stopRelayRetry = useCallback(() => {
+    if (relayRetryRef.current !== null) {
+      window.clearTimeout(relayRetryRef.current);
+      relayRetryRef.current = null;
+    }
+  }, []);
+
   // Leaves embed mode but keeps the player alive so the next tap can start a video without loading anything.
   const destroyEmbed = useCallback(() => {
     stopEmbedTimers();
+    stopRelayRetry();
     embedPendingRef.current = null;
     const player = ytPlayerRef.current;
     if (ytReadyRef.current) {
@@ -241,7 +256,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
     }
     setEmbedActive(false);
-  }, [stopEmbedTimers]);
+  }, [stopEmbedTimers, stopRelayRetry]);
 
   // Lyrics load separately from /api/player so playback never waits on the lyric providers.
   const fetchLyrics = useCallback((token: number, title: string, author: string, duration: number) => {
@@ -367,7 +382,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
 
       try {
-        const hls = new HlsCtor({ enableWorker: true, backBufferLength: 30 });
+        // startPosition makes the stream itself begin at the switch point; seeking after MANIFEST_PARSED
+        // was unreliable because the duration is not known yet at that moment, so switches restarted at 0.
+        const hls = new HlsCtor({ enableWorker: true, backBufferLength: 30, startPosition: startAt > 0 ? startAt : -1 });
         hlsRef.current = hls;
         hls.on(HlsCtor.Events.MANIFEST_PARSED, () => applyStart());
         hls.on(HlsCtor.Events.ERROR, (_event, details) => {
@@ -520,12 +537,81 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     [ensureEmbedPlayer, stopEmbedTimers],
   );
 
+  // One more chance for the relay while the embed is the audible source. If it answers now, playback moves
+  // onto the media element at the embed's current position; the element keeps playing in the background,
+  // which the embed never can on iOS. Returns true when the handover was started.
+  const attemptRelayHandover = useCallback(
+    async (token: number, track: Track): Promise<boolean> => {
+      if (!stateRef.current.embedActive) return false;
+      let res: Response | null = null;
+      let data: (PlayerResponse & { error?: string }) | null = null;
+      try {
+        res = await fetch(`/api/player?v=${encodeURIComponent(track.id)}`);
+        data = (await res.json()) as PlayerResponse & { error?: string };
+      } catch {
+        res = null;
+      }
+      if (token !== loadTokenRef.current) return false;
+      if (!res?.ok || !data?.audio) return false;
+      if (!stateRef.current.embedActive) return false;
+      const player = ytPlayerRef.current;
+      let at = stateRef.current.time;
+      try {
+        if (player && ytReadyRef.current) {
+          const embedTime = player.getCurrentTime();
+          if (Number.isFinite(embedTime) && embedTime > 0) at = embedTime;
+        }
+      } catch {
+        // Embed mid-load; the state clock is close enough.
+      }
+      const wasPlaying = stateRef.current.playing;
+      setMeta(data);
+      setDuration(data.duration);
+      void fetchLyrics(token, data.title, data.author, data.duration);
+      try {
+        player?.pauseVideo();
+      } catch {
+        // Embed still loading; the relay element takes over audibly and retires it on "playing".
+      }
+      if (stateRef.current.mode === "video" && data.hls) {
+        const started = await startVideo(data, at, wasPlaying);
+        if (token !== loadTokenRef.current) return false;
+        if (!started) startAudio(data, at, wasPlaying);
+      } else {
+        startAudio(data, at, wasPlaying);
+      }
+      // Paused handover: retire the embed now so the controls drive the loaded element, not the iframe.
+      if (!wasPlaying) destroyEmbed();
+      return true;
+    },
+    [destroyEmbed, fetchLyrics, startAudio, startVideo],
+  );
+
+  const scheduleRelayRetry = useCallback(
+    (token: number, track: Track, attempt: number) => {
+      stopRelayRetry();
+      if (attempt >= RELAY_RETRY_DELAYS_MS.length) return;
+      relayRetryRef.current = window.setTimeout(() => {
+        relayRetryRef.current = null;
+        if (token !== loadTokenRef.current || !stateRef.current.embedActive) return;
+        void attemptRelayHandover(token, track).then((handed) => {
+          if (!handed && token === loadTokenRef.current && stateRef.current.embedActive) {
+            scheduleRelayRetry(token, track, attempt + 1);
+          }
+        });
+      }, RELAY_RETRY_DELAYS_MS[attempt]);
+    },
+    [attemptRelayHandover, stopRelayRetry],
+  );
+
   const loadTrack = useCallback(
     async (track: Track, autoplay: boolean, startAt = 0) => {
       const token = ++loadTokenRef.current;
       const audio = audioRef.current;
       const video = videoRef.current;
       switchingRef.current = true;
+      stopRelayRetry();
+      bgDroppedRef.current = false;
       setLoading(true);
       setError(null);
       setPlaying(false);
@@ -594,6 +680,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       if (!res || res.status >= 500) {
         if (!touch) startEmbed(track.id, startAt, autoplay);
         void fetchLyrics(token, track.title, track.author, 0);
+        // The embed cannot play in the background, so keep asking the relay; it often answers a little later.
+        scheduleRelayRetry(token, track, 0);
         return;
       }
       if (touch) destroyEmbed();
@@ -602,7 +690,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setPlaying(false);
       setError(data?.error ?? "This track could not be loaded.");
     },
-    [addRecent, destroyEmbed, destroyHls, fetchLyrics, startAudio, startEmbed, startVideo],
+    [addRecent, destroyEmbed, destroyHls, fetchLyrics, scheduleRelayRetry, startAudio, startEmbed, startVideo, stopRelayRetry],
   );
 
   // MARK: navigation actions
@@ -737,8 +825,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setModeState(nextMode);
       writeList(MODE_KEY, nextMode);
       if (stateRef.current.embedActive) {
-        // The embed always shows video, so switching modes only updates the preference.
+        // The embed always shows video, so switching modes only updates the preference — except that
+        // asking for Audio is a chance to move playback onto the relay element, which keeps playing
+        // in the background where iOS would suspend the embed.
         stateRef.current.mode = nextMode;
+        if (nextMode === "audio") {
+          const track = stateRef.current.current;
+          if (track) void attemptRelayHandover(loadTokenRef.current, track);
+        }
         return;
       }
       const data = stateRef.current.meta;
@@ -786,7 +880,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         startAudio(data, at, wasPlaying);
       }
     },
-    [startAudio, startVideo],
+    [attemptRelayHandover, startAudio, startVideo],
   );
 
   const retry = useCallback(() => {
@@ -1005,6 +1099,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     return () => {
       stopEmbedTimers();
+      stopRelayRetry();
       const player = ytPlayerRef.current;
       ytPlayerRef.current = null;
       ytReadyRef.current = false;
@@ -1014,7 +1109,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         // Already gone with the page.
       }
     };
-  }, [stopEmbedTimers]);
+  }, [stopEmbedTimers, stopRelayRetry]);
 
   useEffect(() => {
     handleEndedRef.current = handleEnded;
@@ -1072,6 +1167,39 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
   }, [playing, time, duration, meta]);
 
+  // Background handover: a <video> element stops with the screen locked, an <audio> element does not.
+  // When the page hides mid-video, drop to the audio stream at the same position; when it comes back
+  // and the listener still wants video, pick the picture back up where the audio has reached.
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        if (stateRef.current.embedActive || sourceRef.current !== "video" || !stateRef.current.playing) return;
+        const data = stateRef.current.meta;
+        const video = videoRef.current;
+        if (data?.audio && video) {
+          bgDroppedRef.current = true;
+          startAudio(data, video.currentTime, true);
+        }
+        return;
+      }
+      if (bgDroppedRef.current) {
+        bgDroppedRef.current = false;
+        const data = stateRef.current.meta;
+        const audio = audioRef.current;
+        if (stateRef.current.mode === "video" && data?.hls && audio) {
+          void startVideo(data, audio.currentTime, stateRef.current.playing);
+        }
+      }
+      // Foreground again with the embed still in charge: give the relay another chance to take over.
+      if (stateRef.current.embedActive) {
+        const track = stateRef.current.current;
+        if (track) void attemptRelayHandover(loadTokenRef.current, track);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [attemptRelayHandover, startAudio, startVideo]);
+
   const actions = useMemo<PlayerActions>(
     () => ({
       playQueue,
@@ -1119,8 +1247,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
   return (
     <PlayerContext.Provider value={value}>
-      {/* Kept in the DOM: iOS keeps background audio and lock-screen controls alive for attached media elements. */}
-      <audio ref={audioRef} preload="auto" hidden />
+      {/* Kept rendered (not display:none): iOS keeps background audio and lock-screen controls alive for attached media elements. */}
+      <audio ref={audioRef} className="media-engine" preload="auto" />
       {children}
     </PlayerContext.Provider>
   );

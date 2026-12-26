@@ -834,6 +834,17 @@ a {
   padding-right: 4px;
 }
 
+/* The relay audio element: kept rendered (never display:none) so iOS keeps it alive for background play. */
+.media-engine {
+  position: fixed;
+  left: 0;
+  bottom: 0;
+  width: 2px;
+  height: 2px;
+  opacity: 0;
+  pointer-events: none;
+}
+
 /* ---------- now playing pane ---------- */
 
 .now {
@@ -1080,7 +1091,9 @@ a {
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  margin-top: 4px;
+  /* Absorbs the sheet's spare height above the title, so the title, seek bar and controls sit
+     together at the bottom instead of leaving a dead empty stretch under them. */
+  margin-top: auto;
 }
 
 .now-text {
@@ -1844,12 +1857,12 @@ a {
   }
 
   .cover {
-    max-width: min(44vw, 172px);
+    max-width: min(76vw, 330px);
     border-radius: 22px;
   }
 
   .now-meta {
-    margin-top: 0;
+    margin-top: auto;
   }
 
   .now-title {
@@ -1857,8 +1870,8 @@ a {
   }
 
   .stage-lyrics {
-    max-width: min(80vw, 280px);
-    height: 208px;
+    max-width: min(76vw, 330px);
+    height: min(76vw, 330px);
     padding: 10px 14px 6px;
     border-radius: 22px;
   }
