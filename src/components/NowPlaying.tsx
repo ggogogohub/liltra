@@ -76,6 +76,9 @@ export function NowPlaying() {
         <div className="now-glow" aria-hidden="true" style={{ backgroundImage: `url(${art})` }} />
       ) : null}
 
+      {/* In the collapsed embed bar this invisible strip on the left opens the full player; controls stay tappable. */}
+      <button type="button" className="now-bar-open" aria-label="Open full player" onClick={() => actions.setExpanded(true)} />
+
       <header className="now-top">
         <button type="button" className="icon-btn now-close" onClick={() => actions.setExpanded(false)} aria-label="Close player">
           <Icons.ChevronDown />
@@ -115,7 +118,7 @@ export function NowPlaying() {
             onClick={() => actions.toggle()}
             aria-label={current ? `${current.title} video` : "Video"}
           />
-          {embedActive ? <div className="now-embed" data-liltra-embed="true" ref={embedHostRef} /> : null}
+          <div className="now-embed" data-liltra-embed="true" ref={embedHostRef} hidden={!embedActive} />
         </div>
 
         <div className="now-meta">

@@ -6,6 +6,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -72,6 +73,14 @@ function loadYouTubeApi(): Promise<void> {
     });
   }
   return ytApiPromise;
+}
+
+// Layout effects run inside the tap that caused the render, which is what lets iOS start media with sound.
+// useLayoutEffect does nothing on the server, so fall back to useEffect there to keep hydration quiet.
+const useGestureEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+function isTouchDevice(): boolean {
+  return typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
 }
 
 interface PlayerActions {
@@ -366,6 +375,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setCurrent(track);
       addRecent(track);
 
+      // Phones get YouTube's player first, created inside the tap itself: iOS only lets media start
+      // with sound while the user gesture is still active, so waiting for the relay first costs a tap.
+      const touch = isTouchDevice();
+      if (touch) startEmbed(startAt, autoplay);
+
       let res: Response | null = null;
       let data: (PlayerResponse & { error?: string }) | null = null;
       try {
@@ -376,6 +390,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
       if (token !== loadTokenRef.current) return;
       if (res?.ok && data?.audio) {
+        if (touch) destroyEmbed();
         setMeta(data);
         setDuration(data.duration);
         if (stateRef.current.mode === "video" && data.hls) {
@@ -388,7 +403,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         return;
       }
       if (!res || res.status >= 500) {
-        startEmbed(startAt, autoplay);
+        if (!touch) startEmbed(startAt, autoplay);
         // Lyrics come straight from LRCLIB, so they still work when the relay is blocked.
         void fetch(`/api/lyrics?title=${encodeURIComponent(track.title)}&author=${encodeURIComponent(track.author)}`)
           .then((lyricsRes) => (lyricsRes.ok ? (lyricsRes.json() as Promise<{ lyrics: Lyrics }>) : null))
@@ -400,6 +415,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           });
         return;
       }
+      if (touch) destroyEmbed();
       switchingRef.current = false;
       setLoading(false);
       setPlaying(false);
@@ -485,6 +501,17 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       active.pause();
     } else {
       if (stateRef.current.error) {
+        // A deferred play that the browser blocked (iOS) is allowed once it runs inside the tap.
+        if (active.src) {
+          void active
+            .play()
+            .then(() => setError(null))
+            .catch(() => {
+              const track = stateRef.current.current;
+              if (track) void loadTrack(track, true);
+            });
+          return;
+        }
         const track = stateRef.current.current;
         if (track) void loadTrack(track, true);
         return;
@@ -662,6 +689,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setLiked(readList(LIKED_KEY));
     setRecent(readList(RECENT_KEY));
 
+    // Phones start the YouTube player inside the tap, so its API script is fetched ahead of time.
+    if (isTouchDevice()) void loadYouTubeApi().catch(() => {});
+
     return () => {
       audio.pause();
       audio.removeEventListener("loadedmetadata", onLoadedMetadata);
@@ -762,7 +792,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   };
 
   // Mount YouTube's embed player inside the Now playing stage whenever the relay is unavailable.
-  useEffect(() => {
+  useGestureEffect(() => {
     if (!embedActive || !current) return;
     const wrapper = embedHostRef.current;
     if (!wrapper) return;

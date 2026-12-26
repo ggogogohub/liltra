@@ -5,11 +5,12 @@ import { Icons } from "./icons";
 import { usePlayer } from "./PlayerProvider";
 
 export function MiniPlayer() {
-  const { current, meta, playing, loading, error, time, duration, actions } = usePlayer();
+  const { current, meta, playing, loading, error, time, duration, embedActive, actions } = usePlayer();
   const total = duration > 0 ? duration : (meta?.duration ?? 0);
   const pct = total > 0 ? Math.min(100, (time / total) * 100) : 0;
 
-  if (!current) return <div className="mini" data-visible="false" aria-hidden="true" />;
+  // With the embed playing, the collapsed Now playing sheet is itself the mini bar (it holds the live player).
+  if (!current || embedActive) return <div className="mini" data-visible="false" aria-hidden="true" />;
 
   const title = cleanTitle(meta?.title ?? current.title);
   const author = cleanAuthor(meta?.author ?? current.author);

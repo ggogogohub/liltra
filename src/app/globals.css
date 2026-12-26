@@ -1023,12 +1023,21 @@ a {
   box-shadow: 0 30px 60px -24px rgba(0, 0, 0, 0.95), 0 0 0 1px rgba(255, 255, 255, 0.07);
 }
 
+.now-embed[hidden] {
+  display: none;
+}
+
 .now-embed > div,
 .now-embed iframe {
   display: block;
   width: 100%;
   height: 100%;
   border: 0;
+}
+
+/* Only shown while the embed is collapsed into the mobile mini bar (see the mobile block below). */
+.now-bar-open {
+  display: none;
 }
 
 .now-meta {
@@ -1654,11 +1663,12 @@ a {
   .main {
     height: auto;
     overflow: visible;
-    padding-bottom: calc(170px + env(safe-area-inset-bottom));
+    padding-bottom: calc(150px + env(safe-area-inset-bottom));
   }
 
+  /* In an installed app the page runs under the status bar; clear it here instead of doubling the sheet's inset. */
   .page {
-    padding: 26px 18px 36px;
+    padding: calc(12px + env(safe-area-inset-top)) 18px 36px;
   }
 
   .hero {
@@ -1679,7 +1689,8 @@ a {
     position: fixed;
     inset: 0;
     z-index: 60;
-    height: auto;
+    /* auto let the sheet grow past the viewport, so the last lyrics lines were unreachable. */
+    height: 100dvh;
     margin: 0;
     border: 0;
     border-radius: 0;
@@ -1698,8 +1709,13 @@ a {
     transition: transform 0.42s var(--ease), visibility 0s linear 0s;
   }
 
+  /* The blurred cover glow bled behind the header on phones; the sheet reads cleaner without it. */
+  .now-glow {
+    display: none;
+  }
+
   .now-top {
-    padding: calc(12px + env(safe-area-inset-top)) 16px 4px 12px;
+    padding: calc(4px + env(safe-area-inset-top)) 14px 2px 10px;
   }
 
   .now-kicker {
@@ -1729,43 +1745,48 @@ a {
     max-height: 300px;
   }
 
+  /* A floating dock rather than a full width bar; it sits ~59px tall above the home indicator. */
   .tabbar {
     position: fixed;
-    left: 0;
-    right: 0;
-    bottom: 0;
+    left: 50%;
+    bottom: calc(10px + env(safe-area-inset-bottom));
     z-index: 50;
     display: grid;
     grid-template-columns: repeat(4, 1fr);
-    padding: 8px 8px calc(6px + env(safe-area-inset-bottom));
-    background: rgba(9, 9, 12, 0.82);
-    backdrop-filter: blur(22px) saturate(1.5);
-    -webkit-backdrop-filter: blur(22px) saturate(1.5);
-    border-top: 1px solid var(--line);
+    width: min(348px, calc(100vw - 32px));
+    padding: 5px;
+    border-radius: 26px;
+    transform: translateX(-50%);
+    background: rgba(20, 20, 27, 0.88);
+    backdrop-filter: blur(24px) saturate(1.6);
+    -webkit-backdrop-filter: blur(24px) saturate(1.6);
+    border: 1px solid var(--line-strong);
+    box-shadow: var(--shadow-float);
   }
 
   .tab {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 4px;
-    padding: 6px 4px;
-    border-radius: 14px;
+    gap: 2px;
+    padding: 5px 4px;
+    border-radius: 21px;
     color: var(--paper-faint);
     text-decoration: none;
-    font-size: 10.5px;
+    font-size: 10px;
     font-weight: 600;
     letter-spacing: 0.01em;
-    transition: color 0.16s var(--ease);
+    transition: color 0.16s var(--ease), background-color 0.16s var(--ease);
   }
 
   .tab svg {
-    width: 22px;
-    height: 22px;
+    width: 21px;
+    height: 21px;
   }
 
   .tab[aria-current="page"] {
     color: var(--paper);
+    background: rgba(255, 255, 255, 0.07);
   }
 
   .tab[aria-current="page"] svg {
@@ -1776,7 +1797,7 @@ a {
     position: fixed;
     left: 10px;
     right: 10px;
-    bottom: calc(74px + env(safe-area-inset-bottom));
+    bottom: calc(78px + env(safe-area-inset-bottom));
     z-index: 45;
     display: flex;
     align-items: center;
@@ -1877,6 +1898,115 @@ a {
     height: 100%;
     border-radius: var(--r-pill);
     background: var(--accent-grad);
+  }
+
+  /* Collapsed with the YouTube embed playing: the sheet turns into a compact bar that keeps the live player
+     visible and tappable, so there is no hidden iframe ghost and one tap brings the full player back. */
+  html.js .now[data-embed="true"]:not([data-open="true"]) {
+    inset: auto 10px calc(78px + env(safe-area-inset-bottom)) 10px;
+    height: 66px;
+    transform: none;
+    visibility: visible;
+    border-radius: 22px;
+    border: 1px solid var(--line-strong);
+    background: rgba(24, 24, 31, 0.94);
+    box-shadow: var(--shadow-float);
+    transition: none;
+    z-index: 46;
+  }
+
+  .now[data-embed="true"]:not([data-open="true"]) .now-top,
+  .now[data-embed="true"]:not([data-open="true"]) .progress,
+  .now[data-embed="true"]:not([data-open="true"]) .now-tools,
+  .now[data-embed="true"]:not([data-open="true"]) .lyrics {
+    display: none;
+  }
+
+  .now[data-embed="true"]:not([data-open="true"]) .now-bar-open {
+    position: absolute;
+    inset: 0 130px 0 0;
+    z-index: 2;
+    display: block;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  .now[data-embed="true"]:not([data-open="true"]) .now-scroll {
+    flex-direction: row;
+    align-items: center;
+    gap: 10px;
+    padding: 0 8px 0 9px;
+    overflow: hidden;
+  }
+
+  .now[data-embed="true"]:not([data-open="true"]) .stage {
+    flex: 0 0 88px;
+    width: 88px;
+  }
+
+  .now[data-embed="true"]:not([data-open="true"]) .now-embed {
+    width: 88px;
+    height: 50px;
+    aspect-ratio: auto;
+    border-radius: 12px;
+    box-shadow: none;
+  }
+
+  .now[data-embed="true"]:not([data-open="true"]) .now-meta {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+  }
+
+  .now[data-embed="true"]:not([data-open="true"]) .now-text {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .now[data-embed="true"]:not([data-open="true"]) .now-title {
+    display: block;
+    font-size: 14px;
+    line-height: 1.2;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .now[data-embed="true"]:not([data-open="true"]) .now-author {
+    margin-top: 1px;
+    font-size: 12px;
+  }
+
+  .now[data-embed="true"]:not([data-open="true"]) .like-btn {
+    display: none;
+  }
+
+  .now[data-embed="true"]:not([data-open="true"]) .controls {
+    gap: 0;
+    margin: 0;
+  }
+
+  .now[data-embed="true"]:not([data-open="true"]) .controls > :first-child,
+  .now[data-embed="true"]:not([data-open="true"]) .controls > :last-child {
+    display: none;
+  }
+
+  .now[data-embed="true"]:not([data-open="true"]) .controls .icon-btn {
+    width: 38px;
+    height: 38px;
+  }
+
+  .now[data-embed="true"]:not([data-open="true"]) .play-big {
+    width: 42px;
+    height: 42px;
+    margin: 0 2px;
+  }
+
+  .now[data-embed="true"]:not([data-open="true"]) .play-big svg {
+    width: 20px;
+    height: 20px;
   }
 }
 
