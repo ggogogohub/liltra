@@ -54,16 +54,35 @@ const IOS_PRODUCER: ClientDef = {
 const IOS_APP: ClientDef = {
   name: "IOS",
   id: "5",
-  version: "20.10.4",
-  ua: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+  version: "21.26.4",
+  ua: "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
   context: {
     client: {
       clientName: "IOS",
-      clientVersion: "20.10.4",
+      clientVersion: "21.26.4",
       deviceMake: "Apple",
       deviceModel: "iPhone16,2",
       osName: "iPhone",
       osVersion: "18.3.2.22D82",
+      hl: "en",
+      gl: "US",
+    },
+  },
+};
+
+// Current Android versions still stream anonymously from server IPs where older clients get a sign-in check.
+const ANDROID_APP: ClientDef = {
+  name: "ANDROID",
+  id: "3",
+  version: "21.26.364",
+  ua: "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip",
+  context: {
+    client: {
+      clientName: "ANDROID",
+      clientVersion: "21.26.364",
+      androidSdkVersion: 30,
+      osName: "Android",
+      osVersion: "11",
       hl: "en",
       gl: "US",
     },
@@ -281,7 +300,7 @@ interface ClientAttempt {
 const ATTEMPTS: ClientAttempt[] = [
   { client: IOS_PRODUCER, allowProgressive: false },
   { client: IOS_APP, allowProgressive: false },
-  { client: ANDROID_VR, allowProgressive: true },
+  { client: ANDROID_APP, allowProgressive: true },
 ];
 
 export async function resolvePlayer(videoId: string): Promise<ResolvedPlayer> {

@@ -8,8 +8,12 @@ import { LyricsPanel } from "./LyricsPanel";
 import { usePlayer } from "./PlayerProvider";
 
 export function NowPlaying() {
-  const { current, meta, mode, playing, loading, error, time, duration, expanded, shuffle, repeat, liked, videoShowing, embedActive, embedHostRef, embedLyrics, hlsAvailable, videoRef, actions } = usePlayer();
+  const { current, meta, mode, playing, loading, error, time, duration, expanded, shuffle, repeat, liked, videoShowing, embedActive, embedHostRef, lyrics, hlsAvailable, videoRef, actions } = usePlayer();
   const [pipReady, setPipReady] = useState(false);
+  const [lyricsOpen, setLyricsOpen] = useState(false);
+  // Lyrics belong to the Audio side of the player: a button on the artwork swaps it for the lyrics card.
+  const audioMode = mode === "audio";
+  const showLyrics = lyricsOpen && audioMode;
 
   const trackDuration = duration > 0 ? duration : (meta?.duration ?? 0);
   const progress = trackDuration > 0 ? Math.min(time, trackDuration) : 0;
@@ -98,7 +102,7 @@ export function NowPlaying() {
 
       <div className="now-scroll">
         <div className="stage">
-          <div className="cover" data-idle={!current} hidden={videoShowing}>
+          <div className="cover" data-idle={!current} hidden={videoShowing || showLyrics}>
             {current ? (
               <img src={meta?.thumbnail ?? current.thumbnail} alt="" width={600} height={600} decoding="async" />
             ) : (
@@ -110,6 +114,33 @@ export function NowPlaying() {
               </span>
             ) : null}
           </div>
+          {audioMode && current && !showLyrics ? (
+            <button
+              type="button"
+              className="lyrics-toggle"
+              aria-pressed={false}
+              aria-label="Show lyrics"
+              onClick={() => setLyricsOpen(true)}
+            >
+              <Icons.Lyrics />
+              Lyrics
+            </button>
+          ) : null}
+          {showLyrics ? (
+            <div className="stage-lyrics">
+              <LyricsPanel
+                lyrics={lyrics}
+                hasTrack={Boolean(current)}
+                time={time}
+                onSeek={(seconds) => actions.seek(seconds)}
+                action={
+                  <button type="button" className="chip-btn lyrics-hide" onClick={() => setLyricsOpen(false)}>
+                    Hide lyrics
+                  </button>
+                }
+              />
+            </div>
+          ) : null}
           <video
             ref={videoRef}
             className="now-video"
@@ -219,13 +250,6 @@ export function NowPlaying() {
             </button>
           ) : null}
         </div>
-
-        <LyricsPanel
-          lyrics={embedActive ? embedLyrics : (meta?.lyrics ?? null)}
-          hasTrack={Boolean(current)}
-          time={time}
-          onSeek={(seconds) => actions.seek(seconds)}
-        />
       </div>
     </section>
   );

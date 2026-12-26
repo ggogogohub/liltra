@@ -9,6 +9,7 @@ interface Props {
   hasTrack: boolean;
   time: number;
   onSeek: (seconds: number) => void;
+  action?: React.ReactNode;
 }
 
 function activeLineIndex(lines: { time: number }[], time: number): number {
@@ -20,7 +21,7 @@ function activeLineIndex(lines: { time: number }[], time: number): number {
   return active;
 }
 
-export function LyricsPanel({ lyrics, hasTrack, time, onSeek }: Props) {
+export function LyricsPanel({ lyrics, hasTrack, time, onSeek, action }: Props) {
   const viewRef = useRef<HTMLDivElement | null>(null);
   const lineRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const holdUntilRef = useRef(0);
@@ -79,8 +80,11 @@ export function LyricsPanel({ lyrics, hasTrack, time, onSeek }: Props) {
   return (
     <section className="lyrics" aria-label="Lyrics">
       <div className="lyrics-head">
-        <h2 className="lyrics-title">Lyrics</h2>
-        {lyrics?.source ? <span className="lyrics-credit">via {lyrics.source}</span> : null}
+        <span className="lyrics-heading">
+          <h2 className="lyrics-title">Lyrics</h2>
+          {lyrics?.source ? <span className="lyrics-credit">via {lyrics.source}</span> : null}
+        </span>
+        {action}
       </div>
       {body}
     </section>

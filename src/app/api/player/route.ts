@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 
 import { resolvePlayer } from "@/lib/innertube";
-import { getLyrics } from "@/lib/lyrics";
 import { signPayload } from "@/lib/token";
 import type { PlayerResponse } from "@/lib/types";
 
@@ -17,7 +16,6 @@ export async function GET(request: Request) {
   }
   try {
     const player = await resolvePlayer(videoId);
-    const lyrics = await getLyrics(player.title, player.author, player.duration);
     const payload: PlayerResponse = {
       id: player.id,
       title: player.title,
@@ -29,7 +27,7 @@ export async function GET(request: Request) {
         ? { url: `/api/stream?t=${signPayload({ u: player.audioUrl, k: "a", v: player.id })}` }
         : null,
       hls: player.hlsUrl ? { url: `/api/hls?t=${signPayload({ u: player.hlsUrl, k: "h", v: player.id, m: true })}` } : null,
-      lyrics,
+      lyrics: { synced: null, plain: null, source: null },
     };
     return NextResponse.json(payload, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {

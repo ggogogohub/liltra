@@ -85,6 +85,23 @@ function isTouchDevice(): boolean {
   return typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
 }
 
+// 20 ms of silence: playing this inside a tap "unlocks" the audio element so iOS lets it start with sound later.
+const SILENT_WAV =
+  "data:audio/wav;base64,UklGRsQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YaAAAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA";
+
+function unlockAudio(audio: HTMLAudioElement): void {
+  if (audio.dataset.unlocked) return;
+  audio.dataset.unlocked = "1";
+  try {
+    audio.src = SILENT_WAV;
+    void audio.play().catch(() => {
+      // Unlocking is best-effort; relay playback still starts on the next tap.
+    });
+  } catch {
+    // ignore
+  }
+}
+
 interface PlayerActions {
   playQueue: (tracks: Track[], startIndex?: number) => void;
   toggle: () => void;
@@ -118,7 +135,7 @@ interface PlayerContextValue {
   // True while YouTube's own embed player in this page is the audio source (relay was blocked by YouTube's sign-in check).
   embedActive: boolean;
   embedHostRef: RefObject<HTMLDivElement | null>;
-  embedLyrics: Lyrics | null;
+  lyrics: Lyrics | null;
   hlsAvailable: boolean;
   videoRef: RefObject<HTMLVideoElement | null>;
   actions: PlayerActions;
@@ -168,7 +185,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const [recent, setRecent] = useState<Track[]>([]);
   const [videoShowing, setVideoShowing] = useState(false);
   const [embedActive, setEmbedActive] = useState(false);
-  const [embedLyrics, setEmbedLyrics] = useState<Lyrics | null>(null);
+  const [lyrics, setLyrics] = useState<Lyrics | null>(null);
+  const lyricsTokenRef = useRef(0);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -225,6 +243,20 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setEmbedActive(false);
   }, [stopEmbedTimers]);
 
+  // Lyrics load separately from /api/player so playback never waits on the lyric providers.
+  const fetchLyrics = useCallback((token: number, title: string, author: string, duration: number) => {
+    const request = ++lyricsTokenRef.current;
+    const params = new URLSearchParams({ title, author, duration: String(Math.max(0, Math.round(duration || 0))) });
+    void fetch(`/api/lyrics?${params}`)
+      .then((res) => (res.ok ? (res.json() as Promise<{ lyrics: Lyrics }>) : null))
+      .then((body) => {
+        if (token === loadTokenRef.current && request === lyricsTokenRef.current && body) setLyrics(body.lyrics);
+      })
+      .catch(() => {
+        // Lyrics are optional; playback does not depend on them.
+      });
+  }, []);
+
   const addRecent = useCallback((track: Track) => {
     setRecent((prev) => {
       const next = [track, ...prev.filter((t) => t.id !== track.id)].slice(0, MAX_RECENT);
@@ -253,10 +285,28 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       audio.load();
       if (autoplay) {
         void audio.play().catch((err: unknown) => {
+          if (err instanceof Error && err.name === "NotAllowedError") {
+            // iOS refused to start outside a tap: hand playback back to the embed that is already running.
+            if (stateRef.current.embedActive && ytPlayerRef.current) {
+              try {
+                ytPlayerRef.current.playVideo();
+              } catch {
+                // Embed not ready; the error below still tells the listener what to do.
+              }
+              setLoading(false);
+              setPlaying(true);
+              return;
+            }
+            switchingRef.current = false;
+            setLoading(false);
+            setPlaying(false);
+            setError("Tap play to start listening.");
+            return;
+          }
           if (switchingRef.current) return;
           setLoading(false);
           setPlaying(false);
-          setError(err instanceof Error && err.name === "NotAllowedError" ? "Tap play to start listening." : "Playback could not start. Try again.");
+          setError("Playback could not start. Try again.");
         });
       } else {
         switchingRef.current = false;
@@ -495,15 +545,20 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
       setVideoShowing(false);
       setMeta(null);
-      setEmbedLyrics(null);
+      setLyrics(null);
       stateRef.current.meta = null;
       setCurrent(track);
       addRecent(track);
 
       // Phones get YouTube's player first, created inside the tap itself: iOS only lets media start
       // with sound while the user gesture is still active, so waiting for the relay first costs a tap.
+      // The audio element is unlocked in the same tap so the relay can take over (and keep playing in
+      // the background) once /api/player answers.
       const touch = isTouchDevice();
-      if (touch) startEmbed(track.id, startAt, autoplay);
+      if (touch) {
+        startEmbed(track.id, startAt, autoplay);
+        if (audio) unlockAudio(audio);
+      }
 
       let res: Response | null = null;
       let data: (PlayerResponse & { error?: string }) | null = null;
@@ -515,9 +570,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
       if (token !== loadTokenRef.current) return;
       if (res?.ok && data?.audio) {
-        if (touch) destroyEmbed();
         setMeta(data);
         setDuration(data.duration);
+        void fetchLyrics(token, data.title, data.author, data.duration);
+        // Silence the embed that started on the tap; it is stopped for good once the relay is playing
+        // (see onPlaying) or resumed if the relay is refused.
+        if (stateRef.current.embedActive) {
+          try {
+            ytPlayerRef.current?.pauseVideo();
+          } catch {
+            // Embed still loading; it will be stopped when the relay starts.
+          }
+        }
         if (stateRef.current.mode === "video" && data.hls) {
           const started = await startVideo(data, startAt, autoplay);
           if (token !== loadTokenRef.current) return;
@@ -529,15 +593,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
       if (!res || res.status >= 500) {
         if (!touch) startEmbed(track.id, startAt, autoplay);
-        // Lyrics come straight from LRCLIB, so they still work when the relay is blocked.
-        void fetch(`/api/lyrics?title=${encodeURIComponent(track.title)}&author=${encodeURIComponent(track.author)}`)
-          .then((lyricsRes) => (lyricsRes.ok ? (lyricsRes.json() as Promise<{ lyrics: Lyrics }>) : null))
-          .then((body) => {
-            if (token === loadTokenRef.current && body) setEmbedLyrics(body.lyrics);
-          })
-          .catch(() => {
-            // Lyrics are optional; playback does not depend on them.
-          });
+        void fetchLyrics(token, track.title, track.author, 0);
         return;
       }
       if (touch) destroyEmbed();
@@ -546,7 +602,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setPlaying(false);
       setError(data?.error ?? "This track could not be loaded.");
     },
-    [addRecent, destroyEmbed, destroyHls, startAudio, startEmbed, startVideo],
+    [addRecent, destroyEmbed, destroyHls, fetchLyrics, startAudio, startEmbed, startVideo],
   );
 
   // MARK: navigation actions
@@ -749,9 +805,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   // MARK: media element wiring
 
   useEffect(() => {
-    const audio = new Audio();
-    audio.preload = "auto";
-    audioRef.current = audio;
+    const audio = audioRef.current;
+    if (!audio) return;
+    // Safari's "playback" session keeps audio running when the screen locks and ignores the silent switch.
+    try {
+      const audioSession = (navigator as Navigator & { audioSession?: { type: string } }).audioSession;
+      if (audioSession) audioSession.type = "playback";
+    } catch {
+      // Older browsers have no audio session API; media elements still play in the foreground.
+    }
 
     const storedMode = (() => {
       try {
@@ -766,9 +828,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     }
 
     const audioActive = () => sourceRef.current === "audio" && loadTokenRef.current > 0;
+    // The silent unlock clip is not the track; ignore every event it fires.
+    const isUnlockClip = () => audio.src.startsWith("data:");
 
     const onLoadedMetadata = () => {
-      if (!audioActive()) return;
+      if (!audioActive() || isUnlockClip()) return;
       const at = resumeAtRef.current;
       if (at > 0 && Number.isFinite(audio.duration) && at < audio.duration) {
         try {
@@ -777,33 +841,49 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           // ignore
         }
       }
+      // WebKit reports double duration for YouTube's AAC stream, so trust the player API's value when present.
       const known = stateRef.current.meta?.duration ?? 0;
-      if (Number.isFinite(audio.duration) && audio.duration > 0) setDuration(known > 0 && known - audio.duration > 0.5 ? known : audio.duration);
+      if (known > 0) setDuration(known);
+      else if (Number.isFinite(audio.duration) && audio.duration > 0) setDuration(audio.duration);
     };
     const onPlaying = () => {
-      if (loadTokenRef.current === 0) return;
+      if (loadTokenRef.current === 0 || isUnlockClip()) return;
       if (sourceRef.current === "audio") {
         switchingRef.current = false;
         resumeAtRef.current = 0;
         setLoading(false);
         setPlaying(true);
         setError(null);
+        // The relay is now the audible source; retire the YouTube embed that was opened on the tap.
+        if (stateRef.current.embedActive) destroyEmbed();
       }
     };
     const onPause = () => {
-      if (sourceRef.current !== "audio" || switchingRef.current) return;
+      if (sourceRef.current !== "audio" || switchingRef.current || isUnlockClip()) return;
       setPlaying(false);
     };
     const onTimeUpdate = () => {
-      if (sourceRef.current !== "audio" || switchingRef.current) return;
+      if (sourceRef.current !== "audio" || switchingRef.current || isUnlockClip()) return;
       setTime(audio.currentTime);
     };
     const onEnded = () => {
-      if (sourceRef.current !== "audio") return;
+      if (sourceRef.current !== "audio" || isUnlockClip()) return;
       handleEnded();
     };
     const onError = () => {
-      if (sourceRef.current !== "audio" || switchingRef.current || loadTokenRef.current === 0) return;
+      if (sourceRef.current !== "audio" || loadTokenRef.current === 0 || isUnlockClip()) return;
+      if (stateRef.current.embedActive && ytPlayerRef.current) {
+        switchingRef.current = false;
+        try {
+          ytPlayerRef.current.playVideo();
+        } catch {
+          // fall through to the visible error below
+        }
+        setLoading(false);
+        setPlaying(true);
+        return;
+      }
+      if (switchingRef.current) return;
       setLoading(false);
       setPlaying(false);
       setError("Audio playback failed. Tap retry.");
@@ -846,6 +926,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setLoading(false);
       setPlaying(true);
       setError(null);
+      if (stateRef.current.embedActive) destroyEmbed();
     };
     const onPause = () => {
       if (!videoActive() || switchingRef.current) return;
@@ -1028,15 +1109,21 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       videoShowing: ((videoShowing || embedActive) && mode === "video"),
       embedActive,
       embedHostRef,
-      embedLyrics,
+      lyrics,
       hlsAvailable: Boolean(meta?.hls),
       videoRef,
       actions,
     }),
-    [current, meta, queue, mode, playing, loading, error, time, duration, expanded, shuffle, repeat, liked, recent, videoShowing, embedActive, embedLyrics, actions],
+    [current, meta, queue, mode, playing, loading, error, time, duration, expanded, shuffle, repeat, liked, recent, videoShowing, embedActive, lyrics, actions],
   );
 
-  return <PlayerContext.Provider value={value}>{children}</PlayerContext.Provider>;
+  return (
+    <PlayerContext.Provider value={value}>
+      {/* Kept in the DOM: iOS keeps background audio and lock-screen controls alive for attached media elements. */}
+      <audio ref={audioRef} preload="auto" hidden />
+      {children}
+    </PlayerContext.Provider>
+  );
 }
 
 export function usePlayer(): PlayerContextValue {

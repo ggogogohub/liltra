@@ -17,5 +17,5 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "Missing title." }, { status: 400 });
   }
   const lyrics = await getLyrics(title, author, Number.isFinite(duration) && duration > 0 ? duration : 0);
-  return NextResponse.json({ lyrics }, { headers: { "Cache-Control": "private, max-age=3600" } });
+  return NextResponse.json({ lyrics }, { headers: { "Cache-Control": "public, s-maxage=86400, stale-while-revalidate=604800" } });
 }

@@ -146,6 +146,15 @@ export const PipIcon = (p: IconProps) => (
   </Svg>
 );
 
+export const LyricsIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M4 6h16" />
+    <path d="M4 11h11" />
+    <path d="M4 16h7" />
+    <path d="M15 17.5c0-2 1.4-3 3-3.4V8.5l3-.7v8.7a2.1 2.1 0 1 1-1.5-2" />
+  </Svg>
+);
+
 export const CloseIcon = (p: IconProps) => (
   <Svg {...p}>
     <path d="m6 6 12 12M18 6 6 18" />
@@ -218,6 +227,7 @@ export const Icons = {
   Video: VideoIcon,
   Audio: AudioIcon,
   Pip: PipIcon,
+  Lyrics: LyricsIcon,
   Close: CloseIcon,
   ChevronDown: ChevronDownIcon,
   ChevronLeft: ChevronLeftIcon,

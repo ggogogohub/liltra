@@ -38,7 +38,7 @@ export function Shell({ children }: { children: ReactNode }) {
         </nav>
         <div className="side-foot">
           <p className="side-note">Audio first. Video when you want it. Lyrics that keep time.</p>
-          <p className="side-credit">Streams relayed from YouTube · Lyrics by LRCLIB</p>
+          <p className="side-credit">Streams relayed from YouTube · Lyrics by NetEase &amp; LRCLIB</p>
         </div>
       </aside>
 
