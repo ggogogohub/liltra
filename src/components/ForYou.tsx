@@ -9,6 +9,7 @@ import { Shelf } from "./TrackCards";
 
 const RECENT_KEY = "liltra.recent.v1";
 const LIKED_KEY = "liltra.liked.v1";
+const ROT_KEY = "liltra.foryou.rot.v1";
 
 function readTracks(key: string): Track[] {
   try {
@@ -59,37 +60,65 @@ function interleave(lists: Track[][]): Track[] {
 export function ForYou() {
   const [recent, setRecent] = useState<Track[]>([]);
   const [suggested, setSuggested] = useState<ShelfData | null>(null);
+  const [because, setBecause] = useState<ShelfData[]>([]);
 
   useEffect(() => {
     const played = readTracks(RECENT_KEY);
     const likedTracks = readTracks(LIKED_KEY);
     setRecent(played.slice(0, 12));
     const exclude = [...new Set([...played, ...likedTracks].map((t) => t.id))].slice(0, 80);
+    const excludeSet = new Set(exclude);
     const controller = new AbortController();
     const { signal } = controller;
+    // no-store on purpose: these shelves must be rebuilt from today's listening on every visit,
+    // never served from a browser cache of an earlier visit.
     const fetchItems = (url: string): Promise<Track[]> =>
-      fetch(url, { signal })
+      fetch(url, { signal, cache: "no-store" })
         .then((res) => (res.ok ? (res.json() as Promise<{ items?: Track[] }>) : null))
         .then((body) => body?.items ?? [])
         .catch(() => []);
 
-    const jobs: Array<Promise<Track[]>> = [];
-    // Similar songs for the listener's own top tracks (liked first) — the strongest signal,
-    // ahead of the broader artist searches below.
-    const seedTracks: Track[] = [];
+    // Seed pool: liked first (strongest signal), then recent plays. The starting point rotates
+    // on every visit, so the home opens on different corners of the listener's taste each time
+    // instead of the same three tracks forever — and new listening reshapes the pool at once.
+    const pool: Track[] = [];
     for (const track of [...likedTracks, ...played]) {
-      if (!seedTracks.some((s) => s.id === track.id)) seedTracks.push(track);
-      if (seedTracks.length >= 3) break;
+      if (!pool.some((s) => s.id === track.id)) pool.push(track);
     }
-    for (const seed of seedTracks) {
-      jobs.push(fetchItems(`/api/radio?v=${encodeURIComponent(seed.id)}`));
+    let rot = 0;
+    try {
+      rot = Number(window.localStorage.getItem(ROT_KEY) ?? "0") || 0;
+      window.localStorage.setItem(ROT_KEY, String(rot + 1));
+    } catch {
+      rot = 0;
     }
+    const rotated = pool.map((_, i) => pool[(i + rot) % pool.length]);
+    const seedTracks = rotated.slice(0, 3);
+
+    const radioJobs = seedTracks.map((seed) => fetchItems(`/api/radio?v=${encodeURIComponent(seed.id)}`));
     const artists = seedArtists(likedTracks, played);
+    const jobs: Array<Promise<Track[]>> = [...radioJobs];
     if (artists.length > 0) {
       jobs.push(fetchItems(`/api/for-you?seeds=${encodeURIComponent(artists.join(","))}&exclude=${exclude.join(",")}`));
     }
     if (jobs.length > 0) {
       void Promise.all(jobs).then((lists) => {
+        const radioLists = lists.slice(0, radioJobs.length);
+        // One shelf per seed track: "More like <artist>", straight from that track's similars.
+        const shelves: ShelfData[] = [];
+        seedTracks.forEach((seed, i) => {
+          const items = (radioLists[i] ?? []).filter((t) => !excludeSet.has(t.id)).slice(0, 12);
+          if (items.length < 4) return;
+          const artist = cleanAuthor(typeof seed.author === "string" ? seed.author : "");
+          shelves.push({
+            id: `because-${seed.id}`,
+            kind: "song",
+            title: artist.length >= 2 ? `More like ${artist}` : "More like this",
+            items,
+          });
+        });
+        setBecause(shelves.slice(0, 2));
+        // And one merged mix across every source, for the top of the personalised block.
         const seen = new Set<string>(exclude);
         const merged: Track[] = [];
         for (const track of interleave(lists)) {
@@ -104,11 +133,14 @@ export function ForYou() {
     return () => controller.abort();
   }, []);
 
-  if (recent.length === 0 && !suggested) return null;
+  if (recent.length === 0 && !suggested && because.length === 0) return null;
   return (
     <>
       {recent.length > 0 ? <Shelf shelf={{ id: "jump-back-in", kind: "song", title: "Jump back in", items: recent }} /> : null}
       {suggested ? <Shelf shelf={suggested} /> : null}
+      {because.map((shelf) => (
+        <Shelf key={shelf.id} shelf={shelf} />
+      ))}
     </>
   );
 }

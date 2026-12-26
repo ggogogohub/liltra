@@ -220,6 +220,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const radioBusyRef = useRef(false);
   // The track the latest continuation fetch belongs to; reset when a fresh queue starts.
   const radioForRef = useRef<string | null>(null);
+  // Tracks whose similar songs have already been woven into the up-next queue.
+  const insertedForRef = useRef<Set<string>>(new Set());
 
   const stateRef = useRef({ mode, queue, current, meta, playing, shuffle, repeat, autoplay, time, error, loading, duration, embedActive });
   stateRef.current = { mode, queue, current, meta, playing, shuffle, repeat, autoplay, time, error, loading, duration, embedActive };
@@ -611,35 +613,69 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     [attemptRelayHandover, stopRelayRetry],
   );
 
+  // One similar-songs lookup; shared by the up-next weaving and the end-of-queue continuation.
+  const radioItems = useCallback(async (trackId: string): Promise<Track[]> => {
+    const res = await fetch(`/api/radio?v=${encodeURIComponent(trackId)}`);
+    if (!res.ok) throw new Error("Similar songs unavailable.");
+    const body = (await res.json()) as { items?: Track[] };
+    return Array.isArray(body.items) ? body.items : [];
+  }, []);
+
   // Similar-songs continuation: appends YouTube's watch-next picks for a track to the end of the
   // queue. Guarded per track so the prefetch and the track-end handler cannot stack fetches.
-  const fetchContinuation = useCallback(async (trackId: string): Promise<number> => {
-    if (radioBusyRef.current || radioForRef.current === trackId) return 0;
-    radioBusyRef.current = true;
-    radioForRef.current = trackId;
-    try {
-      const res = await fetch(`/api/radio?v=${encodeURIComponent(trackId)}`);
-      if (!res.ok) {
+  const fetchContinuation = useCallback(
+    async (trackId: string): Promise<number> => {
+      if (radioBusyRef.current || radioForRef.current === trackId) return 0;
+      radioBusyRef.current = true;
+      radioForRef.current = trackId;
+      try {
+        const items = await radioItems(trackId);
+        const q = stateRef.current.queue;
+        const known = new Set(q.map((t) => t.id));
+        const fresh = items.filter((t) => !known.has(t.id)).slice(0, 12);
+        if (fresh.length === 0) return 0;
+        const nextQueue = [...q, ...fresh];
+        setQueue(nextQueue);
+        stateRef.current.queue = nextQueue;
+        return fresh.length;
+      } catch {
         radioForRef.current = null; // A failed fetch may be retried by a later trigger.
         return 0;
+      } finally {
+        radioBusyRef.current = false;
       }
-      const body = (await res.json()) as { items?: Track[] };
-      const items = Array.isArray(body.items) ? body.items : [];
-      const q = stateRef.current.queue;
-      const known = new Set(q.map((t) => t.id));
-      const fresh = items.filter((t) => !known.has(t.id)).slice(0, 12);
-      if (fresh.length === 0) return 0;
-      const nextQueue = [...q, ...fresh];
-      setQueue(nextQueue);
-      stateRef.current.queue = nextQueue;
-      return fresh.length;
-    } catch {
-      radioForRef.current = null;
-      return 0;
-    } finally {
-      radioBusyRef.current = false;
-    }
-  }, []);
+    },
+    [radioItems],
+  );
+
+  // The heart of "up next should sound like this one": when a track starts, weave its similar
+  // songs in directly behind it, so whatever plays next matches its genre and language instead
+  // of whatever happened to sit next in the list it was tapped from. The rest of the tapped list
+  // still follows after the similars. Runs once per track per queue.
+  const insertSimilarsFor = useCallback(
+    (track: Track) => {
+      if (!stateRef.current.autoplay || insertedForRef.current.has(track.id)) return;
+      insertedForRef.current.add(track.id);
+      void radioItems(track.id)
+        .then((items) => {
+          // Only reshape the queue if this track is still the one playing.
+          const { queue: q, current: c } = stateRef.current;
+          if (!c || c.id !== track.id) return;
+          const idx = q.findIndex((t) => t.id === track.id);
+          if (idx < 0 || q.length - idx > 40) return;
+          const known = new Set(q.map((t) => t.id));
+          const fresh = items.filter((t) => !known.has(t.id)).slice(0, 4);
+          if (fresh.length === 0) return;
+          const nextQueue = [...q.slice(0, idx + 1), ...fresh, ...q.slice(idx + 1)];
+          setQueue(nextQueue);
+          stateRef.current.queue = nextQueue;
+        })
+        .catch(() => {
+          insertedForRef.current.delete(track.id); // A later play of this track may try again.
+        });
+    },
+    [radioItems],
+  );
 
   // Prefetch the continuation while the last-but-one track is still playing, so the queue is
   // already longer by the time the listener reaches its end.
@@ -686,6 +722,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setCurrent(track);
       addRecent(track);
       ensureContinuationFor(track);
+      insertSimilarsFor(track);
 
       // Phones get YouTube's player first, created inside the tap itself: iOS only lets media start
       // with sound while the user gesture is still active, so waiting for the relay first costs a tap.
@@ -741,7 +778,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setPlaying(false);
       setError(data?.error ?? "This track could not be loaded.");
     },
-    [addRecent, destroyEmbed, destroyHls, ensureContinuationFor, fetchLyrics, scheduleRelayRetry, startAudio, startEmbed, startVideo, stopRelayRetry],
+    [addRecent, destroyEmbed, destroyHls, ensureContinuationFor, fetchLyrics, insertSimilarsFor, scheduleRelayRetry, startAudio, startEmbed, startVideo, stopRelayRetry],
   );
 
   // MARK: navigation actions
@@ -795,6 +832,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       if (tracks.length === 0) return;
       const index = Math.max(0, Math.min(startIndex, tracks.length - 1));
       radioForRef.current = null; // A fresh queue re-arms the continuation for its own last tracks.
+      insertedForRef.current = new Set();
       setQueue(tracks);
       stateRef.current.queue = tracks;
       void loadTrack(tracks[index], true);
