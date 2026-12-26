@@ -186,7 +186,21 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         }
       };
 
-      if (video.canPlayType("application/vnd.apple.mpegurl")) {
+      // Chrome on macOS claims it can play HLS natively, then fails to demux it, so hls.js goes first
+      // whenever Media Source is available. Native playback is kept for Safari versions without MSE.
+      let HlsCtor: (typeof import("hls.js"))["default"] | null = null;
+      try {
+        const mod = await import("hls.js");
+        if (mod.default.isSupported()) HlsCtor = mod.default;
+      } catch {
+        HlsCtor = null;
+      }
+
+      if (!HlsCtor) {
+        if (!video.canPlayType("application/vnd.apple.mpegurl")) {
+          setVideoShowing(false);
+          return false;
+        }
         video.src = data.hls.url;
         video.load();
         video.onloadedmetadata = () => {
@@ -197,12 +211,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
 
       try {
-        const mod = await import("hls.js");
-        const HlsCtor = mod.default;
-        if (!HlsCtor.isSupported()) {
-          setVideoShowing(false);
-          return false;
-        }
         const hls = new HlsCtor({ enableWorker: true, backBufferLength: 30 });
         hlsRef.current = hls;
         hls.on(HlsCtor.Events.MANIFEST_PARSED, () => applyStart());

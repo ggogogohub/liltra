@@ -1573,12 +1573,49 @@ a {
 
 /* ---------- mobile: tab bar, mini player, sheet ---------- */
 
+/* Touch screens get larger hit areas for the compact controls. */
+@media (pointer: coarse) {
+  .mode-btn {
+    min-height: 40px;
+  }
+
+  .chip-btn {
+    min-height: 44px;
+  }
+
+  .icon-btn {
+    width: 44px;
+    height: 44px;
+  }
+
+  .range {
+    height: 36px;
+  }
+}
+
 .tabbar {
   display: none;
 }
 
 .mini {
   display: none;
+}
+
+/* Between the desktop rail and the mobile sheet the main column gets too narrow for a side by side hero. */
+@media (min-width: 1180px) and (max-width: 1339px) {
+  .hero {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 26px;
+  }
+
+  .display {
+    font-size: clamp(54px, 4.6vw, 64px);
+  }
+
+  .featured {
+    aspect-ratio: 16 / 9;
+    max-height: none;
+  }
 }
 
 @media (max-width: 1179px) {
@@ -1717,7 +1754,7 @@ a {
     position: fixed;
     left: 10px;
     right: 10px;
-    bottom: calc(66px + env(safe-area-inset-bottom));
+    bottom: calc(74px + env(safe-area-inset-bottom));
     z-index: 45;
     display: flex;
     align-items: center;
@@ -1786,6 +1823,10 @@ a {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .mini[data-error="true"] .mini-author {
+    color: #ff9a8a;
   }
 
   .mini .mini-btn {
