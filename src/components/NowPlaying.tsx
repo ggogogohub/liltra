@@ -119,6 +119,8 @@ export function NowPlaying() {
             aria-label={current ? `${current.title} video` : "Video"}
           />
           <div className="now-embed" data-liltra-embed="true" ref={embedHostRef} />
+          {/* Masks YouTube's own title and logo overlay; the API has no option to switch them off. */}
+          <span className="embed-scrim" aria-hidden="true" />
         </div>
 
         <div className="now-meta">

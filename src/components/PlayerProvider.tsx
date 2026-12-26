@@ -226,7 +226,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [stopEmbedTimers]);
 
   const addRecent = useCallback((track: Track) => {
-    setRecent((prev) => [track, ...prev.filter((t) => t.id !== track.id)].slice(0, MAX_RECENT));
+    setRecent((prev) => {
+      const next = [track, ...prev.filter((t) => t.id !== track.id)].slice(0, MAX_RECENT);
+      writeList(RECENT_KEY, next);
+      return next;
+    });
   }, []);
 
   // MARK: loading a track
@@ -735,7 +739,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [loadTrack]);
 
   const toggleLike = useCallback((track: Track) => {
-    setLiked((prev) => (prev.some((t) => t.id === track.id) ? prev.filter((t) => t.id !== track.id) : [track, ...prev]));
+    setLiked((prev) => {
+      const next = prev.some((t) => t.id === track.id) ? prev.filter((t) => t.id !== track.id) : [track, ...prev];
+      writeList(LIKED_KEY, next);
+      return next;
+    });
   }, []);
 
   // MARK: media element wiring
@@ -931,10 +939,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     handleEndedRef.current = handleEnded;
   }, [handleEnded]);
 
-  // Persist library state.
-  useEffect(() => writeList(LIKED_KEY, liked), [liked]);
-  useEffect(() => writeList(RECENT_KEY, recent), [recent]);
-
   // Lock-screen / OS media controls.
   useEffect(() => {
     const shown = meta ?? current;
@@ -1020,7 +1024,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       repeat,
       liked,
       recent,
-      videoShowing: (videoShowing && mode === "video") || embedActive,
+      // Only Video mode shows the picture; in Audio mode the embed keeps playing, hidden behind the artwork.
+      videoShowing: ((videoShowing || embedActive) && mode === "video"),
       embedActive,
       embedHostRef,
       embedLyrics,

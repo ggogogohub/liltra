@@ -513,6 +513,8 @@ a {
 }
 
 .rail {
+  /* Without paint containment WebKit counted the off-screen cards as page overflow, so home could be dragged sideways. */
+  contain: paint;
   display: flex;
   gap: 20px;
   overflow-x: auto;
@@ -948,6 +950,8 @@ a {
   position: relative;
   display: flex;
   justify-content: center;
+  align-items: flex-start; /* without this Safari stretches .cover and drops its aspect-ratio */
+  flex: 0 0 auto;
   width: 100%;
 }
 
@@ -1027,16 +1031,33 @@ a {
   pointer-events: none;
 }
 
-/* Safari does not derive height from aspect-ratio on flex items, so 16:9 comes from a percentage padding. */
-.now[data-embed="true"] .stage {
+/* Safari does not derive height from aspect-ratio on flex items, so 16:9 comes from a percentage padding.
+   Only Video mode shows the embed; in Audio mode it keeps playing hidden behind the artwork. */
+.now[data-embed="true"][data-video="true"] .stage {
   height: 0;
   padding-bottom: 56.25%;
 }
 
-.now[data-embed="true"] .now-embed {
+.now[data-embed="true"][data-video="true"] .now-embed {
   visibility: visible;
   pointer-events: auto;
   box-shadow: 0 30px 60px -24px rgba(0, 0, 0, 0.95), 0 0 0 1px rgba(255, 255, 255, 0.07);
+}
+
+.embed-scrim {
+  display: none;
+}
+
+.now[data-embed="true"][data-video="true"] .embed-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: block;
+  border-radius: 22px;
+  background:
+    linear-gradient(to bottom, rgba(0, 0, 0, 0.62) 0%, rgba(0, 0, 0, 0) 16%),
+    linear-gradient(to top, rgba(0, 0, 0, 0.96) 0%, rgba(0, 0, 0, 0.82) 7%, rgba(0, 0, 0, 0) 16%);
+  pointer-events: none;
 }
 
 .now-embed > div,
@@ -1363,9 +1384,9 @@ a {
 
 .lyrics-view {
   position: relative;
-  height: 236px;
+  height: 190px;
   overflow-y: auto;
-  padding: 84px 0;
+  padding: 64px 0;
   scroll-behavior: smooth;
   scrollbar-width: none;
   mask-image: linear-gradient(to bottom, transparent, #000 20%, #000 80%, transparent);
@@ -1402,7 +1423,7 @@ a {
 }
 
 .lyrics-plain {
-  max-height: 236px;
+  max-height: 190px;
   overflow-y: auto;
   white-space: pre-wrap;
   color: var(--paper-muted);
@@ -1743,20 +1764,53 @@ a {
     color: var(--paper);
   }
 
+  /* Player, seek and controls come first; lyrics sit below in a shorter pane so they never push the controls off screen. */
   .now-scroll {
-    padding: 12px 20px calc(30px + env(safe-area-inset-bottom));
+    gap: 10px;
+    padding: 8px 18px calc(20px + env(safe-area-inset-bottom));
   }
 
   .cover {
-    max-width: min(72vw, 300px);
+    max-width: min(44vw, 172px);
+    border-radius: 22px;
+  }
+
+  .now-meta {
+    margin-top: 0;
+  }
+
+  .now-title {
+    font-size: 21px;
+  }
+
+  .lyrics {
+    gap: 4px;
+    margin-top: 0;
+    padding-top: 6px;
   }
 
   .lyrics-view {
-    height: 300px;
+    height: 100px;
+    padding: 34px 0;
   }
 
   .lyrics-plain {
-    max-height: 300px;
+    max-height: 100px;
+  }
+
+  /* Video stage is taller than the artwork, so its lyrics pane gives up the extra space. */
+  .now[data-video="true"] .lyrics-view {
+    height: 80px;
+    padding: 26px 0;
+  }
+
+  .now[data-video="true"] .lyrics-plain {
+    max-height: 80px;
+  }
+
+  .lrc-line {
+    padding: 5px 0;
+    font-size: 15px;
   }
 
   /* A floating dock rather than a full width bar; it sits ~59px tall above the home indicator. */
@@ -1965,6 +2019,27 @@ a {
   .now[data-embed="true"]:not([data-open="true"]) .now-embed {
     border-radius: 12px;
     box-shadow: none;
+  }
+
+  /* Audio mode in the mini bar shows the artwork instead of the hidden embed. */
+  .now[data-embed="true"][data-video="false"]:not([data-open="true"]) .cover {
+    width: 100%;
+    height: 50px;
+    max-width: none;
+    aspect-ratio: auto;
+    border-radius: 12px;
+    box-shadow: none;
+  }
+
+  .now[data-embed="true"]:not([data-open="true"]) .cover-eq {
+    display: none;
+  }
+
+  .now[data-embed="true"][data-video="true"]:not([data-open="true"]) .embed-scrim {
+    inset: auto 0 0 0;
+    height: 20px;
+    border-radius: 0 0 12px 12px;
+    background: linear-gradient(to top, rgba(0, 0, 0, 0.92), rgba(0, 0, 0, 0));
   }
 
   .now[data-embed="true"]:not([data-open="true"]) .now-meta {

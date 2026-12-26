@@ -1,5 +1,6 @@
 import Link from "next/link";
 
+import { ForYou } from "@/components/ForYou";
 import { Featured, HeroPlay, Shelf } from "@/components/TrackCards";
 import { getShelves } from "@/lib/shelves";
 
@@ -26,6 +27,8 @@ export default async function HomePage() {
         </div>
         {lead ? <Featured items={lead.items} /> : null}
       </header>
+
+      <ForYou />
 
       {ordered.length === 0 ? (
         <div className="empty">
