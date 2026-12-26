@@ -35,6 +35,10 @@ export async function GET(request: Request) {
   } catch (error) {
     const message = error instanceof Error ? error.message : "Could not resolve this video.";
     console.warn(`[player] ${videoId}: ${message}`);
-    return NextResponse.json({ error: "This video cannot be played right now. Try another one." }, { status: 502 });
+    const gated = /confirm you.{1,3}re not a bot|LOGIN_REQUIRED/i.test(message);
+    const userMessage = gated
+      ? "YouTube is asking for a sign-in check from this network right now. Try another song."
+      : "This video cannot be played right now. Try another one.";
+    return NextResponse.json({ error: userMessage }, { status: 502 });
   }
 }

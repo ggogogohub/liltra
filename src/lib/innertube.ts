@@ -1,7 +1,8 @@
 import type { Track } from "./types";
 
 // Public YouTube web client key (same one shipped in the original app's RemoteConfigDefaults.plist).
-const API_KEY = "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc";
+// It is not a private credential; override with INNERTUBE_API_KEY if YouTube rotates it.
+const API_KEY = process.env.INNERTUBE_API_KEY || "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc";
 
 interface ClientDef {
   name: string;
@@ -71,6 +72,8 @@ const IOS_APP: ClientDef = {
 
 export const PLAYER_USER_AGENT = IOS_PRODUCER.ua;
 
+const SESSION_COOKIE = process.env.YOUTUBE_COOKIE?.trim() || "";
+
 async function innertube(
   endpoint: "player" | "search" | "browse",
   body: unknown,
@@ -87,6 +90,8 @@ async function innertube(
         "X-YouTube-Client-Name": client.id,
         "X-YouTube-Client-Version": client.version,
         Origin: "https://www.youtube.com",
+        // Optional operator-supplied session: YouTube bot-gates anonymous /player calls from many IPs.
+        ...(endpoint === "player" && SESSION_COOKIE ? { Cookie: SESSION_COOKIE } : {}),
       },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(12000),
@@ -270,7 +275,7 @@ const ATTEMPTS: ClientAttempt[] = [
 ];
 
 export async function resolvePlayer(videoId: string): Promise<ResolvedPlayer> {
-  let lastError: string | null = null;
+  const failures: string[] = [];
   for (const { client, allowProgressive } of ATTEMPTS) {
     try {
       const data = await innertube(
@@ -309,10 +314,10 @@ export async function resolvePlayer(videoId: string): Promise<ResolvedPlayer> {
           errorReason: null,
         };
       }
-      lastError = statusText === "OK" ? "No playable audio stream was returned." : str(status.reason) || statusText || "Video unavailable.";
+      failures.push(`${client.name}: ${statusText === "OK" ? "no playable audio stream" : str(status.reason) || statusText || "unavailable"}`);
     } catch (error) {
-      lastError = error instanceof Error ? error.message : "Player request failed.";
+      failures.push(`${client.name}: ${error instanceof Error ? error.message : "request failed"}`);
     }
   }
-  throw new Error(lastError ?? "Video unavailable.");
+  throw new Error(failures.join(" / ") || "Video unavailable.");
 }

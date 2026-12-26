@@ -4,7 +4,7 @@ Updated: 2026-12-26
 
 ## Status
 
-Feature complete and locally verified. GitHub push and Vercel production deploy are the remaining steps (see Checklist).
+Feature complete, pushed to GitHub, deployed to Vercel production. One open external limitation: YouTube's anonymous-playback sign-in check (see Known risks) — live playback only resolves for videos YouTube allows anonymously (verified with `dQw4w9WgXcQ`); everything else returns a clear 502 message.
 
 ## What exists
 
@@ -39,12 +39,27 @@ Feature complete and locally verified. GitHub push and Vercel production deploy 
 
 - [x] Local build + API probes
 - [x] Desktop / tablet / mobile browser checks
-- [ ] `git init`, commit, `gh repo create ggogogohub/youtube-ultra`, push
-- [ ] `vercel link`, add `ULTRA_SECRET` to production, `vercel --prod`
-- [ ] Verify live URL: `/`, `/api/player`, `/api/stream` range, `/api/hls` master/variant/segment, browser play audio + video
+- [x] `git init`, commit, `gh repo create ggogogohub/youtube-ultra`, push (https://github.com/ggogogohub/youtube-ultra)
+- [x] `vercel link`, add `ULTRA_SECRET` to production, `vercel --prod` (https://youtube-ultra-ten.vercel.app)
+- [x] Verify live URL: `/`, `/search`, `/liked`, `/manifest.webmanifest` 200; `/api/player?v=dQw4w9WgXcQ` 200 (audio + HLS + 46 synced lines); `/api/stream` Range → 206 `audio/mp4` `bytes 0-1023/3449447`; `/api/hls` master rewritten to `/api/hls?t=…`; bot-gated video → 502 + sign-in-check notice shown in live page
+- [ ] Live playback of arbitrary videos — blocked by YouTube's sign-in check (external; see Known risks)
+
+## Live verification (2026-12-26, youtube-ultra-ten.vercel.app)
+
+- Home 200 (148 kB HTML, 7 shelves), search 200, liked 200, manifest 200.
+- `/api/player?v=cE5qyv9aX6M` → 502 `{"error":"YouTube is asking for a sign-in check from this network right now. Try another song."}`; clicking a home card in Chrome shows that text with a Retry button.
+- Temporary debug artifacts removed before this deploy: `src/app/api/probe/route.ts`, `vercel.json` (region experiments made no difference).
+
+## Bot-gate investigation (2026-12-26)
+
+- Vercel serverless (iad1, sin1, bom1, fra1, gru1, hnd1, sfo1) and Edge runtime → `LOGIN_REQUIRED` "Sign in to confirm you're not a bot" for IOS_PRODUCER, IOS, ANDROID_VR.
+- Local machine (residential IP) → same result for `cE5qyv9aX6M`, `kJQP7kiw5Fk`, `9bZkp7q19f0`, `fJ9rUzIMcZQ`, `JGwWNGJdvx8`, `OPf0YbXqDm0`, `RgKAFK5djSk`; only `dQw4w9WgXcQ` returns OK.
+- Matrix tried locally: clients IOS_PRODUCER, IOS, ANDROID_VR, WEB, MWEB, WEB_EMBEDDED_PLAYER, TVHTML5, TVHTML5_SIMPLY_EMBEDDED_PLAYER, ANDROID × hosts youtubei.googleapis.com / www.youtube.com / music.youtube.com × 6 public API keys × BotGuard WebPO token (bgutils-js + jsdom) bound to visitorData sent as `serviceIntegrityDimensions.poToken`. All gated.
+- Mitigation shipped: honest 502 message; optional `YOUTUBE_COOKIE` env attached only to `/player` requests.
 
 ## Known risks
 
-- googlevideo may pin media URLs to the requesting IP; `/api/player` and `/api/stream` run in separate Vercel invocations. Verify live; audio auto-recovers via re-resolve, HLS variant/segment 403s would need a signed-URL refresh strategy.
+- YouTube anonymous `/player` currently returns `LOGIN_REQUIRED` for almost every video (datacenter and residential IPs). Without an operator-supplied `YOUTUBE_COOKIE` the live app can only play videos YouTube allows anonymously; search/shelves/lyrics/UI are unaffected.
+- googlevideo may pin media URLs to the requesting IP; `/api/player` and `/api/stream` run in separate Vercel invocations (verified working on Vercel for the allow-listed video). Audio auto-recovers via re-resolve; HLS variant/segment 403s would need a signed-URL refresh strategy.
 - Vercel Hobby bandwidth / function duration limits apply to proxied media.
 - Unofficial InnerTube endpoints can change.
