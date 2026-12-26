@@ -52,10 +52,11 @@ Browser ──► /  /search  /liked  /recent     Next.js App Router
    ├─ /api/player?v=ID   resolvePlayer()  → audio-only AAC URL + HLS master URL
    │                     getLyrics()      → synced or plain lyrics from LRCLIB
    ├─ /api/stream?t=…    signed relay for the audio-only MP4 (Range passthrough, one retry on 403 or 410)
-   └─ /api/hls?t=…       signed relay for HLS playlists and segments, URLs rewritten in place
+   ├─ /api/hls?t=…       signed relay for HLS playlists and segments, URLs rewritten in place
+   └─ /api/lyrics        LRCLIB lookup by title and artist, used when playback runs in the YouTube embed
 ```
 
-The browser never calls YouTube directly. youtubei.googleapis.com refuses cross-origin preflights and googlevideo.com sends no CORS headers, so the server fetches on the browser's behalf. Every media URL carries an HMAC-SHA256 token that names the upstream host and is rejected unless it points at `*.googlevideo.com`.
+The browser never calls YouTube's data API directly. youtubei.googleapis.com refuses cross-origin preflights and googlevideo.com sends no CORS headers, so the server fetches on the browser's behalf. Every media URL carries an HMAC-SHA256 token that names the upstream host and is rejected unless it points at `*.googlevideo.com`. The one direct connection is YouTube's official IFrame player, which is loaded only when the relay returns 5xx and runs the video on the listener's connection.
 
 Audio mode uses the adaptive AAC stream (about 128 kbps) in a plain `<audio>` element. No video is downloaded and no `<video>` is on the page until you ask for it. Video mode loads the HLS master, played through hls.js or natively on Safari.
 
@@ -71,8 +72,8 @@ Lyrics are looked up server side with a few query attempts: title and artist, th
 | `src/lib/shelves.ts` | Home shelf definitions and filtering |
 | `src/lib/token.ts` | Signed stream tokens and the upstream allow list |
 | `src/lib/upstream.ts` | Header passthrough and m3u8 rewriting |
-| `src/app/api/{player,stream,hls}/route.ts` | API routes |
-| `src/components/PlayerProvider.tsx` | Queue, audio and video engines, mode switching, Media Session, liked and recent |
+| `src/app/api/{player,stream,hls,lyrics}/route.ts` | API routes |
+| `src/components/PlayerProvider.tsx` | Queue, audio, video and YouTube embed engines, mode switching, Media Session, liked and recent |
 | `src/components/NowPlaying.tsx` | Player pane: desktop rail and mobile sheet, lyrics, PiP |
 | `src/components/Shell.tsx`, `MiniPlayer.tsx`, `TrackCards.tsx` | App frame and cards |
 | `src/app/globals.css` | Design tokens and layout |
@@ -109,7 +110,9 @@ Optional: `YOUTUBE_COOKIE` is a `Cookie` header value copied from a signed in yo
 
 ## Limits
 
-**YouTube asks for a sign in on most videos.** As of December 2026 the InnerTube `/player` endpoint answers `LOGIN_REQUIRED` ("Sign in to confirm you're not a bot") to anonymous requests for nearly every video. This was tested from Vercel in seven regions and from a home connection, across eight InnerTube clients, three YouTube hosts, six public API keys, and a BotGuard token bound to the request. Only allow listed videos such as `dQw4w9WgXcQ` resolve without a session. When it happens the API returns 502 and the player says "YouTube is asking for a sign-in check from this network right now. Try another song." Nothing is faked. An operator can supply `YOUTUBE_COOKIE` to lift the check for their own deployment. Search, shelves, lyrics lookup and the interface all work without it.
+**The server relay is refused on most videos, so playback falls back to YouTube's own player.** As of December 2026 the InnerTube `/player` endpoint answers `LOGIN_REQUIRED` ("Sign in to confirm you're not a bot") to anonymous requests from servers for nearly every video. This was tested from Vercel in seven regions and from a home connection, across eight InnerTube clients, three YouTube hosts, six public API keys, and a BotGuard token bound to the request. Only allow listed videos such as `dQw4w9WgXcQ` resolve without a session. When the relay fails the player mounts YouTube's official IFrame player inside the Now playing card and plays the track on the listener's own connection, the same way YouTube's site and apps do. That is the mechanism apps like Video Lite++ use: they show YouTube's player to the user, not a relay. It is not a bypass and it does not fetch streams directly. It needs nothing from the server and no sign in. Controls, seek, lyrics, the mini player and the lock screen stay wired to it. A video whose owner has blocked playback outside YouTube shows a message saying so; on a network YouTube flags, the embed shows the same sign in check and the player reports that playback outside YouTube was refused. An operator can supply `YOUTUBE_COOKIE` to lift the check for their own deployment; when the relay works it is used first.
+
+**Lyrics do not depend on the relay.** When playback goes through the embed, the page asks `/api/lyrics`, which queries LRCLIB directly by the title and artist from the search result.
 
 **InnerTube is undocumented.** Google can change it at any time. If playback breaks for everything at once, `resolvePlayer` in `src/lib/innertube.ts` is where clients and context are set.
 
@@ -129,4 +132,5 @@ Optional: `YOUTUBE_COOKIE` is a `Cookie` header value copied from a signed in yo
 - Controls clicked in Chrome at phone and desktop sizes: hero Start listening, featured pick, shelf arrows, search field with Enter and with the Search button, Songs and Videos tabs, cards and rows, like, shuffle, repeat, next, previous, retry, seek by slider and by lyric line, Audio and Video switch in both directions with the position kept, Picture in Picture, mini player pause and play, sheet open and close, and the tab bar and side nav links. Playback continued across client side navigation and the mini player showed a clear failed state when a track was blocked.
 - Video mode uses hls.js whenever Media Source is available, with native HLS as the fallback. Chrome on macOS reports native HLS support and then fails to open the stream, so hls.js is tried first.
 - Lighthouse on the production build: desktop Accessibility 100, Best Practices 100, SEO 100, Agentic Browsing 100 (51 audits, none failed); mobile the same four scores (49 audits, none failed).
+- Embed fallback, checked in Chrome at 1440×900 and 390×844 touch. With the relay answer for `dQw4w9WgXcQ` forced to 502, the Now playing card mounted the YouTube IFrame player at 344×194 on desktop and 350×197 in the phone sheet, playback reached the playing state, the clock advanced from 0:06 to 0:10 and the duration read 3:33. Pause froze the clock, play resumed it, the seek slider jumped to 2:02, clicking a lyric line jumped the video to that line and the active line followed, Media Session reported the track with album "Liltra · YouTube", and the mini progress bar tracked playback. On the phone the video kept playing with the sheet closed and the mini player showed the playing state; opening the sheet showed the embed and 46 synced lyric lines fetched through `/api/lyrics`. Next track tore down the old iframe and started the new one (one iframe in the page). A video that the embed refused showed "The owner of this video does not allow playback outside YouTube" with Retry, and the mini player showed the failed state. The Relay path was re-checked without the mock: audio played with no iframe, switching to Video kept the position and played 1920×1080 through hls.js, and the console stayed clean.
 - Live checks on `liltra-music.vercel.app`: home, search, liked, recent, manifest, icons, `/api/player?v=dQw4w9WgXcQ` (200 with audio, HLS and synced lyrics), `/api/stream` range request (206), `/api/hls` master playlist with rewritten URLs. Gated videos return 502 with the sign in message shown in the player.

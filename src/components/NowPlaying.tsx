@@ -8,7 +8,7 @@ import { LyricsPanel } from "./LyricsPanel";
 import { usePlayer } from "./PlayerProvider";
 
 export function NowPlaying() {
-  const { current, meta, mode, playing, loading, error, time, duration, expanded, shuffle, repeat, liked, videoShowing, hlsAvailable, videoRef, actions } = usePlayer();
+  const { current, meta, mode, playing, loading, error, time, duration, expanded, shuffle, repeat, liked, videoShowing, embedActive, embedHostRef, embedLyrics, hlsAvailable, videoRef, actions } = usePlayer();
   const [pipReady, setPipReady] = useState(false);
 
   const trackDuration = duration > 0 ? duration : (meta?.duration ?? 0);
@@ -51,7 +51,9 @@ export function NowPlaying() {
 
   const statusText = error
     ? null
-    : mode === "video" && meta && !hlsAvailable
+    : embedActive
+      ? "Playing through YouTube"
+      : mode === "video" && meta && !hlsAvailable
       ? "Audio only for this one"
       : videoShowing
         ? "Video on"
@@ -65,6 +67,7 @@ export function NowPlaying() {
       className="now"
       data-open={expanded}
       data-video={videoShowing}
+      data-embed={embedActive}
       data-playing={playing}
       data-idle={!current}
       aria-label="Now playing"
@@ -112,6 +115,7 @@ export function NowPlaying() {
             onClick={() => actions.toggle()}
             aria-label={current ? `${current.title} video` : "Video"}
           />
+          {embedActive ? <div className="now-embed" data-liltra-embed="true" ref={embedHostRef} /> : null}
         </div>
 
         <div className="now-meta">
@@ -203,7 +207,7 @@ export function NowPlaying() {
           ) : (
             <span className="now-status">{statusText}</span>
           )}
-          {videoShowing && pipReady ? (
+          {videoShowing && !embedActive && pipReady ? (
             <button type="button" className="chip-btn" onClick={() => void enterPictureInPicture()}>
               <Icons.Pip />
               Picture in picture
@@ -212,7 +216,7 @@ export function NowPlaying() {
         </div>
 
         <LyricsPanel
-          lyrics={meta?.lyrics ?? null}
+          lyrics={embedActive ? embedLyrics : (meta?.lyrics ?? null)}
           hasTrack={Boolean(current)}
           time={time}
           onSeek={(seconds) => actions.seek(seconds)}

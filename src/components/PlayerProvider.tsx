@@ -14,7 +14,7 @@ import {
 } from "react";
 
 import { cleanAuthor, cleanTitle } from "@/lib/music";
-import type { PlayerResponse, Track } from "@/lib/types";
+import type { Lyrics, PlayerResponse, Track } from "@/lib/types";
 
 export type Mode = "audio" | "video";
 
@@ -23,6 +23,56 @@ const RECENT_KEY = "liltra.recent.v1";
 const MODE_KEY = "liltra.mode.v1";
 const LEGACY_PREFIX = "ultra.";
 const MAX_RECENT = 40;
+
+// Minimal typings for the parts of the YouTube IFrame Player API used here.
+interface YTPlayer {
+  playVideo: () => void;
+  pauseVideo: () => void;
+  seekTo: (seconds: number, allowSeekAhead: boolean) => void;
+  getCurrentTime: () => number;
+  getDuration: () => number;
+  destroy: () => void;
+}
+interface YTEvent {
+  target: YTPlayer;
+  data: number;
+}
+interface YTOptions {
+  videoId: string;
+  playerVars?: Record<string, string | number>;
+  events?: {
+    onReady?: (event: YTEvent) => void;
+    onStateChange?: (event: YTEvent) => void;
+    onError?: (event: YTEvent) => void;
+  };
+}
+type YTWindow = Window & { YT?: { Player: new (el: HTMLElement, options: YTOptions) => YTPlayer }; onYouTubeIframeAPIReady?: () => void };
+
+let ytApiPromise: Promise<void> | null = null;
+
+function loadYouTubeApi(): Promise<void> {
+  const w = window as YTWindow;
+  if (w.YT?.Player) return Promise.resolve();
+  if (!ytApiPromise) {
+    ytApiPromise = new Promise<void>((resolve, reject) => {
+      const previous = w.onYouTubeIframeAPIReady;
+      w.onYouTubeIframeAPIReady = () => {
+        w.onYouTubeIframeAPIReady = previous;
+        previous?.();
+        resolve();
+      };
+      const script = document.createElement("script");
+      script.src = "https://www.youtube.com/iframe_api";
+      script.async = true;
+      script.onerror = () => {
+        ytApiPromise = null;
+        reject(new Error("YouTube player could not load."));
+      };
+      document.head.appendChild(script);
+    });
+  }
+  return ytApiPromise;
+}
 
 interface PlayerActions {
   playQueue: (tracks: Track[], startIndex?: number) => void;
@@ -54,6 +104,10 @@ interface PlayerContextValue {
   liked: Track[];
   recent: Track[];
   videoShowing: boolean;
+  // True while YouTube's own embed player in this page is the audio source (relay was blocked by YouTube's sign-in check).
+  embedActive: boolean;
+  embedHostRef: RefObject<HTMLDivElement | null>;
+  embedLyrics: Lyrics | null;
   hlsAvailable: boolean;
   videoRef: RefObject<HTMLVideoElement | null>;
   actions: PlayerActions;
@@ -102,10 +156,20 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const [liked, setLiked] = useState<Track[]>([]);
   const [recent, setRecent] = useState<Track[]>([]);
   const [videoShowing, setVideoShowing] = useState(false);
+  const [embedActive, setEmbedActive] = useState(false);
+  // Bumped on every embed start so a retry of the same track still rebuilds the iframe.
+  const [embedRun, setEmbedRun] = useState(0);
+  const [embedLyrics, setEmbedLyrics] = useState<Lyrics | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const embedHostRef = useRef<HTMLDivElement | null>(null);
+  const ytPlayerRef = useRef<YTPlayer | null>(null);
+  const embedPollRef = useRef<number | null>(null);
+  const embedGiveUpRef = useRef<number | null>(null);
+  const embedStartRef = useRef(0);
+  const embedAutoplayRef = useRef(true);
   const loadTokenRef = useRef(0);
   // "audio" or "video": which element the last load/switching action targeted.
   const sourceRef = useRef<Mode>("audio");
@@ -113,14 +177,33 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const resumeAtRef = useRef(0);
   const switchingRef = useRef(false);
 
-  const stateRef = useRef({ mode, queue, current, meta, playing, shuffle, repeat, time, error, loading, duration });
-  stateRef.current = { mode, queue, current, meta, playing, shuffle, repeat, time, error, loading, duration };
+  const stateRef = useRef({ mode, queue, current, meta, playing, shuffle, repeat, time, error, loading, duration, embedActive });
+  stateRef.current = { mode, queue, current, meta, playing, shuffle, repeat, time, error, loading, duration, embedActive };
 
   const destroyHls = useCallback(() => {
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
     }
+  }, []);
+
+  const destroyEmbed = useCallback(() => {
+    if (embedPollRef.current !== null) {
+      window.clearInterval(embedPollRef.current);
+      embedPollRef.current = null;
+    }
+    if (embedGiveUpRef.current !== null) {
+      window.clearTimeout(embedGiveUpRef.current);
+      embedGiveUpRef.current = null;
+    }
+    const player = ytPlayerRef.current;
+    ytPlayerRef.current = null;
+    try {
+      player?.destroy();
+    } catch {
+      // The iframe is already gone with its React wrapper.
+    }
+    setEmbedActive(false);
   }, []);
 
   const addRecent = useCallback((track: Track) => {
@@ -236,6 +319,23 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     [destroyHls],
   );
 
+  // YouTube's relay is refused for some videos depending on the server's network; YouTube's own embedded
+  // player runs on the listener's connection instead, the same way YouTube's site and apps play them.
+  const startEmbed = useCallback(
+    (startAt: number, autoplay: boolean) => {
+      embedStartRef.current = startAt;
+      embedAutoplayRef.current = autoplay;
+      switchingRef.current = true;
+      setLoading(true);
+      setPlaying(false);
+      setTime(startAt);
+      setDuration(0);
+      setEmbedActive(true);
+      setEmbedRun((n) => n + 1);
+    },
+    [],
+  );
+
   const loadTrack = useCallback(
     async (track: Track, autoplay: boolean, startAt = 0) => {
       const token = ++loadTokenRef.current;
@@ -248,6 +348,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setTime(startAt);
       setDuration(0);
       destroyHls();
+      destroyEmbed();
       audio?.pause();
       if (audio) {
         audio.removeAttribute("src");
@@ -260,15 +361,21 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
       setVideoShowing(false);
       setMeta(null);
+      setEmbedLyrics(null);
       stateRef.current.meta = null;
       setCurrent(track);
       addRecent(track);
 
+      let res: Response | null = null;
+      let data: (PlayerResponse & { error?: string }) | null = null;
       try {
-        const res = await fetch(`/api/player?v=${encodeURIComponent(track.id)}`);
-        const data = (await res.json()) as PlayerResponse & { error?: string };
-        if (token !== loadTokenRef.current) return;
-        if (!res.ok || !data.audio) throw new Error(data.error ?? "This track could not be loaded.");
+        res = await fetch(`/api/player?v=${encodeURIComponent(track.id)}`);
+        data = (await res.json()) as PlayerResponse & { error?: string };
+      } catch {
+        res = null;
+      }
+      if (token !== loadTokenRef.current) return;
+      if (res?.ok && data?.audio) {
         setMeta(data);
         setDuration(data.duration);
         if (stateRef.current.mode === "video" && data.hls) {
@@ -278,15 +385,27 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         } else {
           startAudio(data, startAt, autoplay);
         }
-      } catch (err) {
-        if (token !== loadTokenRef.current) return;
-        switchingRef.current = false;
-        setLoading(false);
-        setPlaying(false);
-        setError(err instanceof Error ? err.message : "This track could not be loaded.");
+        return;
       }
+      if (!res || res.status >= 500) {
+        startEmbed(startAt, autoplay);
+        // Lyrics come straight from LRCLIB, so they still work when the relay is blocked.
+        void fetch(`/api/lyrics?title=${encodeURIComponent(track.title)}&author=${encodeURIComponent(track.author)}`)
+          .then((lyricsRes) => (lyricsRes.ok ? (lyricsRes.json() as Promise<{ lyrics: Lyrics }>) : null))
+          .then((body) => {
+            if (token === loadTokenRef.current && body) setEmbedLyrics(body.lyrics);
+          })
+          .catch(() => {
+            // Lyrics are optional; playback does not depend on them.
+          });
+        return;
+      }
+      switchingRef.current = false;
+      setLoading(false);
+      setPlaying(false);
+      setError(data?.error ?? "This track could not be loaded.");
     },
-    [addRecent, destroyHls, startAudio, startVideo],
+    [addRecent, destroyEmbed, destroyHls, startAudio, startEmbed, startVideo],
   );
 
   // MARK: navigation actions
@@ -317,9 +436,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const prev = useCallback(() => {
     const { queue: q, current: c, time: t, mode: m } = stateRef.current;
     const active = m === "audio" ? audioRef.current : videoRef.current;
-    if (t > 4 && active) {
-      active.currentTime = 0;
-      return;
+    if (t > 4) {
+      if (stateRef.current.embedActive && ytPlayerRef.current) {
+        ytPlayerRef.current.seekTo(0, true);
+        setTime(0);
+        return;
+      }
+      if (active) {
+        active.currentTime = 0;
+        return;
+      }
     }
     const index = c ? q.findIndex((x) => x.id === c.id) : -1;
     if (index < 0 || q.length === 0) return;
@@ -340,6 +466,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   );
 
   const toggle = useCallback(() => {
+    if (stateRef.current.embedActive) {
+      const player = ytPlayerRef.current;
+      if (!player) return;
+      if (stateRef.current.error) {
+        const track = stateRef.current.current;
+        if (track) void loadTrack(track, true);
+        return;
+      }
+      if (stateRef.current.playing) player.pauseVideo();
+      else player.playVideo();
+      return;
+    }
     const active = sourceRef.current === "video" ? videoRef.current : audioRef.current;
     if (!active) return;
     if (stateRef.current.current && !stateRef.current.meta) return; // still resolving
@@ -358,6 +496,20 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [loadTrack]);
 
   const seek = useCallback((seconds: number) => {
+    if (stateRef.current.embedActive) {
+      const player = ytPlayerRef.current;
+      if (!player) return;
+      const total = stateRef.current.duration > 0 ? stateRef.current.duration : player.getDuration();
+      if (!Number.isFinite(total) || total <= 0) return;
+      const target = Math.max(0, Math.min(seconds, total - 0.25));
+      try {
+        player.seekTo(target, true);
+        setTime(target);
+      } catch {
+        // Player not ready to seek yet.
+      }
+      return;
+    }
     const { duration: dur, mode: m } = stateRef.current;
     const active = m === "video" && videoRef.current ? videoRef.current : audioRef.current;
     if (!active) return;
@@ -376,6 +528,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     (nextMode: Mode) => {
       setModeState(nextMode);
       writeList(MODE_KEY, nextMode);
+      if (stateRef.current.embedActive) {
+        // The embed always shows video, so switching modes only updates the preference.
+        stateRef.current.mode = nextMode;
+        return;
+      }
       const data = stateRef.current.meta;
       const activeMode = sourceRef.current;
       const audio = audioRef.current;
@@ -571,6 +728,21 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }
   endedRef.current = () => {
     const { queue: q, current: c, repeat: rep, shuffle: sh } = stateRef.current;
+    if (stateRef.current.embedActive) {
+      const player = ytPlayerRef.current;
+      if (rep && player) {
+        player.seekTo(0, true);
+        player.playVideo();
+        return;
+      }
+      const index = c ? q.findIndex((t) => t.id === c.id) : -1;
+      if (q.length <= 1 || (!sh && index === q.length - 1)) {
+        setPlaying(false);
+        return;
+      }
+      nextRef.current();
+      return;
+    }
     const active = sourceRef.current === "video" ? videoRef.current : audioRef.current;
     if (rep && active) {
       active.currentTime = 0;
@@ -589,19 +761,140 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     nextRef.current();
   };
 
+  // Mount YouTube's embed player inside the Now playing stage whenever the relay is unavailable.
+  useEffect(() => {
+    if (!embedActive || !current) return;
+    const wrapper = embedHostRef.current;
+    if (!wrapper) return;
+    // The IFrame API swaps the element it is given for an iframe, so the element is created here and React never owns it.
+    const host = document.createElement("div");
+    wrapper.appendChild(host);
+    let cancelled = false;
+    const startAt = embedStartRef.current;
+    const autoplay = embedAutoplayRef.current;
+
+    const stopPolling = () => {
+      if (embedPollRef.current !== null) {
+        window.clearInterval(embedPollRef.current);
+        embedPollRef.current = null;
+      }
+      if (embedGiveUpRef.current !== null) {
+        window.clearTimeout(embedGiveUpRef.current);
+        embedGiveUpRef.current = null;
+      }
+    };
+
+    void loadYouTubeApi()
+      .then(() => {
+        if (cancelled) return;
+        const api = (window as YTWindow).YT;
+        if (!api) return;
+        const player = new api.Player(host, {
+          videoId: current.id,
+          playerVars: {
+            autoplay: autoplay ? 1 : 0,
+            playsinline: 1,
+            rel: 0,
+            modestbranding: 1,
+            start: Math.max(0, Math.floor(startAt)),
+            origin: window.location.origin,
+          },
+          events: {
+            onReady: (event) => {
+              if (cancelled) return;
+              ytPlayerRef.current = event.target;
+              const total = event.target.getDuration();
+              if (Number.isFinite(total) && total > 0) setDuration(total);
+              if (autoplay) {
+                event.target.playVideo();
+                // Autoplay can be refused without a fresh gesture; drop the spinner so the play button is usable.
+                embedGiveUpRef.current = window.setTimeout(() => {
+                  if (!stateRef.current.playing) setLoading(false);
+                }, 4000);
+              } else {
+                switchingRef.current = false;
+                setLoading(false);
+              }
+            },
+            onStateChange: (event) => {
+              if (cancelled) return;
+              if (event.data === 1) {
+                switchingRef.current = false;
+                setLoading(false);
+                setPlaying(true);
+                setError(null);
+                if (embedGiveUpRef.current !== null) {
+                  window.clearTimeout(embedGiveUpRef.current);
+                  embedGiveUpRef.current = null;
+                }
+                if (embedPollRef.current === null) {
+                  embedPollRef.current = window.setInterval(() => {
+                    const active = ytPlayerRef.current;
+                    if (!active) return;
+                    setTime(active.getCurrentTime());
+                    const total = active.getDuration();
+                    if (Number.isFinite(total) && total > 0) setDuration(total);
+                  }, 500);
+                }
+              } else if (event.data === 2) {
+                setPlaying(false);
+              } else if (event.data === 0) {
+                setPlaying(false);
+                handleEnded();
+              }
+            },
+            onError: (event) => {
+              if (cancelled) return;
+              stopPolling();
+              switchingRef.current = false;
+              setLoading(false);
+              setPlaying(false);
+              setError(
+                event.data === 101 || event.data === 150
+                  ? "The owner of this video does not allow playback outside YouTube. Try another track."
+                  : "YouTube could not play this video here. Try another track.",
+              );
+            },
+          },
+        });
+        ytPlayerRef.current = player;
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        switchingRef.current = false;
+        setLoading(false);
+        setError(err instanceof Error ? err.message : "YouTube player could not load.");
+      });
+
+    return () => {
+      cancelled = true;
+      stopPolling();
+      const player = ytPlayerRef.current;
+      ytPlayerRef.current = null;
+      try {
+        player?.destroy();
+      } catch {
+        // Already torn down by loadTrack.
+      }
+      wrapper.replaceChildren();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [embedActive, current, embedRun]);
+
   // Persist library state.
   useEffect(() => writeList(LIKED_KEY, liked), [liked]);
   useEffect(() => writeList(RECENT_KEY, recent), [recent]);
 
   // Lock-screen / OS media controls.
   useEffect(() => {
-    if (typeof navigator === "undefined" || !("mediaSession" in navigator) || !meta) return;
+    const shown = meta ?? current;
+    if (typeof navigator === "undefined" || !("mediaSession" in navigator) || !shown) return;
     const session = navigator.mediaSession;
     session.metadata = new MediaMetadata({
-      title: cleanTitle(meta.title),
-      artist: cleanAuthor(meta.author),
-      album: mode === "video" ? "Liltra · Video" : "Liltra · Audio",
-      artwork: [{ src: meta.thumbnail, sizes: "512x512", type: "image/jpeg" }],
+      title: cleanTitle(shown.title),
+      artist: cleanAuthor(shown.author),
+      album: embedActive ? "Liltra · YouTube" : mode === "video" ? "Liltra · Video" : "Liltra · Audio",
+      artwork: [{ src: shown.thumbnail, sizes: "512x512", type: "image/jpeg" }],
     });
     const handlers: Array<[MediaSessionAction, MediaSessionActionHandler | null]> = [
       ["play", () => toggle()],
@@ -629,7 +922,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         }
       }
     };
-  }, [meta, mode, toggle, prev, next, seek]);
+  }, [meta, current, embedActive, mode, toggle, prev, next, seek]);
 
   useEffect(() => {
     if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
@@ -677,12 +970,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       repeat,
       liked,
       recent,
-      videoShowing: videoShowing && mode === "video",
+      videoShowing: (videoShowing && mode === "video") || embedActive,
+      embedActive,
+      embedHostRef,
+      embedLyrics,
       hlsAvailable: Boolean(meta?.hls),
       videoRef,
       actions,
     }),
-    [current, meta, queue, mode, playing, loading, error, time, duration, expanded, shuffle, repeat, liked, recent, videoShowing, actions],
+    [current, meta, queue, mode, playing, loading, error, time, duration, expanded, shuffle, repeat, liked, recent, videoShowing, embedActive, embedLyrics, actions],
   );
 
   return <PlayerContext.Provider value={value}>{children}</PlayerContext.Provider>;
