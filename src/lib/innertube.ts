@@ -126,20 +126,30 @@ function childText(parent: Record<string, Json>, key: string): string {
   return simpleOrRuns(parent[key]);
 }
 
-function largestThumbnail(parent: Record<string, Json>): string {
+/**
+ * Feed cards render at 150–270 CSS px, so the smallest rendition at or above 480 px wide is sharp at 2x
+ * without paying for a 1280 px poster on every tile.
+ */
+function sizedThumbnail(parent: Record<string, Json>, minWidth: number): string {
   const thumbs = isRecord(parent.thumbnail) ? parent.thumbnail.thumbnails : undefined;
   if (!Array.isArray(thumbs)) return "";
-  let best = "";
-  let bestWidth = -1;
+  let pick = "";
+  let pickWidth = Number.POSITIVE_INFINITY;
+  let largest = "";
+  let largestWidth = -1;
   for (const thumb of thumbs) {
     if (!isRecord(thumb) || typeof thumb.url !== "string") continue;
     const width = typeof thumb.width === "number" ? thumb.width : 0;
-    if (width >= bestWidth) {
-      best = thumb.url;
-      bestWidth = width;
+    if (width >= minWidth && width < pickWidth) {
+      pick = thumb.url;
+      pickWidth = width;
+    }
+    if (width >= largestWidth) {
+      largest = thumb.url;
+      largestWidth = width;
     }
   }
-  return best;
+  return pick || largest;
 }
 
 function durationLabel(renderer: Record<string, Json>): string {
@@ -155,7 +165,7 @@ function rendererToTrack(renderer: Record<string, Json>): Track | null {
     childText(renderer, "longBylineText") ||
     childText(renderer, "ownerText") ||
     childText(renderer, "shortBylineText");
-  const thumb = largestThumbnail(renderer) || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+  const thumb = sizedThumbnail(renderer, 480) || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
   return { id, title, author, thumbnail: thumb, durationText: durationLabel(renderer) };
 }
 
@@ -306,7 +316,8 @@ export async function resolvePlayer(videoId: string): Promise<ResolvedPlayer> {
           id,
           title: str(details.title),
           author: str(details.author),
-          thumbnail: largestThumbnail(details) || `https://i.ytimg.com/vi/${id}/maxresdefault.jpg`,
+          // Player art tops out near 300 CSS px; a 640 px rendition covers 2x displays without a 1280 px download.
+          thumbnail: sizedThumbnail(details, 600) || `https://i.ytimg.com/vi/${id}/sddefault.jpg`,
           duration: duration > 0 ? duration : num(audio?.approxDurationMs, 0) / 1000,
           isLive: details.isLiveContent === true,
           audioUrl,

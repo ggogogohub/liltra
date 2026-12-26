@@ -2,7 +2,7 @@ import { parseLrc, splitTrack } from "./music";
 import type { Lyrics } from "./types";
 
 const LRCLIB = "https://lrclib.net/api";
-const LRCLIB_UA = "YouTubeUltra/1.0 (https://github.com/ggogogohub/youtube-ultra)";
+const LRCLIB_UA = "Liltra/1.0 (https://github.com/ggogogohub/liltra)";
 const TIMEOUT_MS = 5000;
 
 interface LrclibItem {

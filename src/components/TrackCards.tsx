@@ -2,32 +2,54 @@
 
 import { useRef } from "react";
 
+import { cleanAuthor, cleanTitle } from "@/lib/music";
 import type { Shelf as ShelfData } from "@/lib/shelves";
 import type { Track } from "@/lib/types";
-import { Icons } from "./icons";
+import { Equalizer, Icons } from "./icons";
 import { usePlayer } from "./PlayerProvider";
+
+/** "Artist - Song (Official Audio)" reads as "Artist - Song" on screen; raw titles stay untouched for lyric matching. */
+function displayTrack(track: Track): { title: string; author: string } {
+  return { title: cleanTitle(track.title), author: cleanAuthor(track.author) };
+}
 
 interface TrackCardProps {
   track: Track;
   kind: "song" | "video";
   active: boolean;
+  playing: boolean;
   onPlay: () => void;
 }
 
-export function TrackCard({ track, kind, active, onPlay }: TrackCardProps) {
+export function TrackCard({ track, kind, active, playing, onPlay }: TrackCardProps) {
+  const live = active && playing;
+  const view = displayTrack(track);
   return (
-    <button type="button" className="track-card" data-kind={kind} data-active={active} onClick={onPlay} aria-label={`Play ${track.title}`}>
+    <button
+      type="button"
+      className="track-card"
+      data-kind={kind}
+      data-active={active}
+      onClick={onPlay}
+      aria-current={active ? "true" : undefined}
+    >
+      <span className="sr-only">Play </span>
       <span className="card-art">
-        <img src={track.thumbnail} alt="" loading="lazy" width={320} height={kind === "video" ? 180 : 320} />
-        {track.durationText ? <span className="card-dur">{track.durationText}</span> : null}
+        <img
+          src={track.thumbnail}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          width={320}
+          height={kind === "video" ? 180 : 320}
+        />
+        {track.durationText && kind === "video" ? <span className="card-dur">{track.durationText}</span> : null}
         <span className="card-play" aria-hidden="true">
-          <Icons.Play />
+          {live ? <Equalizer /> : <Icons.Play />}
         </span>
       </span>
-      <span className="card-title">{track.title}</span>
-      <span className="card-author" style={{ display: "block" }}>
-        {track.author}
-      </span>
+      <span className="card-title">{view.title}</span>
+      <span className="card-author">{view.author}</span>
     </button>
   );
 }
@@ -47,46 +69,60 @@ export function useTrackPlayer() {
 }
 
 export function TrackGrid({ items }: { items: Track[] }) {
-  const { currentId, play } = useTrackPlayer();
+  const { currentId, playing, play } = useTrackPlayer();
   return (
     <div className="grid">
       {items.map((track, i) => (
-        <TrackCard key={track.id} track={track} kind="song" active={currentId === track.id} onPlay={() => play(items, i)} />
+        <TrackCard
+          key={track.id}
+          track={track}
+          kind="song"
+          active={currentId === track.id}
+          playing={playing}
+          onPlay={() => play(items, i)}
+        />
       ))}
     </div>
   );
 }
 
 export function TrackList({ items, numbered = false }: { items: Track[]; numbered?: boolean }) {
-  const { currentId, play } = useTrackPlayer();
+  const { currentId, playing, play } = useTrackPlayer();
   return (
     <ul className="list">
-      {items.map((track, i) => (
-        <li key={track.id}>
-          <button type="button" className="row" data-active={currentId === track.id} onClick={() => play(items, i)} aria-label={`Play ${track.title}`}>
-            {numbered ? <span className="row-index">{i + 1}</span> : <span className="row-index" />}
-            <span className="row-art">
-              <img src={track.thumbnail} alt="" loading="lazy" width={256} height={144} />
-            </span>
-            <span className="row-text">
-              <span className="row-title" style={{ display: "block" }}>
-                {track.title}
+      {items.map((track, i) => {
+        const active = currentId === track.id;
+        const view = displayTrack(track);
+        return (
+          <li key={track.id}>
+            <button
+              type="button"
+              className="row"
+              data-active={active}
+              onClick={() => play(items, i)}
+              aria-current={active ? "true" : undefined}
+            >
+              <span className="sr-only">Play </span>
+              <span className="row-index">{active && playing ? <Equalizer /> : numbered ? i + 1 : null}</span>
+              <span className="row-art">
+                <img src={track.thumbnail} alt="" loading="lazy" decoding="async" width={128} height={72} />
               </span>
-              <span className="row-author" style={{ display: "block" }}>
-                {track.author}
+              <span className="row-text">
+                <span className="row-title">{view.title}</span>
+                <span className="row-author">{view.author}</span>
               </span>
-            </span>
-            <span className="row-dur">{currentId === track.id ? "Playing" : track.durationText}</span>
-          </button>
-        </li>
-      ))}
+              <span className="row-dur">{active ? (playing ? "Playing" : "Paused") : track.durationText}</span>
+            </button>
+          </li>
+        );
+      })}
     </ul>
   );
 }
 
 export function Shelf({ shelf }: { shelf: ShelfData }) {
   const railRef = useRef<HTMLDivElement | null>(null);
-  const { currentId, play } = useTrackPlayer();
+  const { currentId, playing, play } = useTrackPlayer();
   const headingId = `shelf-${shelf.id}`;
 
   function scrollRail(direction: 1 | -1) {
@@ -118,6 +154,7 @@ export function Shelf({ shelf }: { shelf: ShelfData }) {
             track={track}
             kind={shelf.kind}
             active={currentId === track.id}
+            playing={playing}
             onPlay={() => play(shelf.items, i)}
           />
         ))}
@@ -126,12 +163,35 @@ export function Shelf({ shelf }: { shelf: ShelfData }) {
   );
 }
 
+/** Wide hero tile for the first track of the lead shelf. */
+export function Featured({ items }: { items: Track[] }) {
+  const { actions } = usePlayer();
+  const track = items[0];
+  if (!track) return null;
+  const view = displayTrack(track);
+  return (
+    <button type="button" className="featured" onClick={() => actions.playQueue(items, 0)}>
+      <span className="sr-only">Play </span>
+      <img className="featured-art" src={track.thumbnail} alt="" decoding="async" width={720} height={450} />
+      <span className="featured-scrim" aria-hidden="true" />
+      <span className="featured-body">
+        <span className="featured-kicker">Start here</span>
+        <span className="featured-title">{view.title}</span>
+        <span className="featured-author">{view.author}</span>
+      </span>
+      <span className="featured-play" aria-hidden="true">
+        <Icons.Play />
+      </span>
+    </button>
+  );
+}
+
 export function HeroPlay({ items }: { items: Track[] }) {
   const { actions } = usePlayer();
   return (
     <button type="button" className="btn-primary" disabled={items.length === 0} onClick={() => actions.playQueue(items, 0)}>
       <Icons.Play />
-      Play music
+      Start listening
     </button>
   );
 }

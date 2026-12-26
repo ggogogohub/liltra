@@ -1,90 +1,130 @@
-# YouTube Ultra
+# Liltra
 
-Ad-free music-first web app. Songs play **audio only** by default; a single toggle in the player turns video on (or off) without losing your place. Synced lyrics come from LRCLIB for every track it can match. Installable as a home-screen app (PWA) and laid out for phone, tablet and desktop.
+Music on the web that starts the moment you press play.
 
-Built as the web sibling of the native "YT Only" iOS app in `../harvest-lab`: same InnerTube playback findings, wrapped in a responsive Next.js shell.
+A song opens as audio, so there is no video to load and nothing to watch. It keeps playing with the screen off. If you want the picture, flip to video from the player and the song carries on from the same second. Lyrics scroll in time and seek when you tap a line.
+
+No account. No ads. Nothing to sign up for.
+
+Live: https://liltra-music.vercel.app
+Source: https://github.com/ggogogohub/liltra
+
+## The name and the mark
+
+Liltra comes from lilt (a light, lifting rhythm) and the suffix behind names like lyra. It reads the same in any language and it sits comfortably next to the big streaming brands without copying any of them.
+
+The icon is built from three parts: an open pearl ring, a coral wave running through it, and a single pearl at the end of the wave. It is drawn as vector shapes in `scripts/gen-icons.mjs` and rasterised to every size the web needs: favicon, home screen icons, a maskable icon for Android, the Apple touch icon, and a 1200×630 Open Graph card. The same geometry is inlined as `<BrandMark />` for the app itself, so the logo on screen and the icon on your home screen are the same drawing.
+
+### Domains and handles
+
+Checked on 2026-12-26 through Vercel's registrar. None of these are purchased yet.
+
+| Name | Status | First year |
+| --- | --- | --- |
+| liltra.fm | available | $99 |
+| liltra.app | available | $14.99 |
+| getliltra.com | available | $11.90 |
+| listentoliltra.com | available | $11.90 |
+| liltra.co | available | $29.99 |
+| liltra.io | available | $14.99 (renews at $66.70) |
+| liltra.net | available | $13.50 |
+| liltra.org | available | $9.99 |
+| liltra.com, liltra.music | taken | |
+| liltra.vercel.app | taken by another project | |
+
+Handles: GitHub user `liltra` is taken, so the repository lives at `ggogogohub/liltra`. `getliltra`, `liltra-app`, `liltra-music` and `liltrahq` are free on GitHub. `liltra` is free on npm. Until a domain is bought, the app is served from `liltra-music.vercel.app`, and setting `NEXT_PUBLIC_SITE_URL` switches every canonical and Open Graph link in one step.
 
 ## What it does
 
-- **Home** — "Just listen." hero with one-tap *Play music*, plus shelves: Today's hits, Fresh drops, Low light lo-fi, Throwback anthems, Slow and acoustic, Party starters, Trending on YouTube.
-- **Search** — songs grid + videos list, filter tabs (Everything / Songs / Videos), mood chips when empty.
-- **Liked / Recent** — stored on the device (localStorage); no account needed.
-- **Player** — spinning record artwork in audio mode, 16:9 video in video mode, Audio/Video segmented switch, seek bar, shuffle, repeat, like, Picture-in-Picture (video mode, where the browser supports it), Media Session lock-screen/OS controls, next/previous.
-- **Lyrics** — time-synced lines auto-scroll and highlight; tap a line to seek. Falls back to plain lyrics, then a clear "no lyrics" note.
-- **PWA** — manifest, icons, minimal service worker (network-first navigation, cached static assets), `viewport-fit=cover` + safe-area padding, installable to the home screen.
+- **Home.** A short hero with one large "Start listening" button and a featured pick, then shelves: Today's hits, Fresh drops, Low light, lo-fi, Throwback anthems, Slow and acoustic, Party starters, and Trending on YouTube.
+- **Search.** Songs in a grid, videos in a list, with a Songs / Videos / Everything switch and mood chips before you type anything.
+- **Liked and Recent.** Saved in `localStorage` on your device. Libraries saved under the old name are read once and kept.
+- **Player.** Audio and video modes share one position. You get a seek bar, shuffle, repeat, like, next and previous, Picture in Picture for video, and lock screen controls through the Media Session API.
+- **Lyrics.** Synced lines from LRCLIB highlight and scroll as the song plays. Tap a line to jump there. If only plain lyrics exist, you get those; if none exist, the player says so.
+- **Installable.** A web app manifest, maskable icons and a small service worker make it a home screen app on Android, iOS and desktop. Thumbnails are cached, most recent 240 kept, and app shells are cached so a cold launch is instant.
+- **Made to be used by keyboard and screen reader.** Every control has an accessible name that matches its visible text, focus rings are visible, motion respects `prefers-reduced-motion`, and cards are real buttons.
 
-## Architecture
+## How it works
 
 ```
-Browser ──► /  /search  /liked  /recent   (Next.js App Router, server components + client player)
+Browser ──► /  /search  /liked  /recent     Next.js App Router
    │
-   ├─ /api/player?v=ID   → resolvePlayer() : IOS_PRODUCER InnerTube player → audio-only AAC URL + HLS master URL
-   │                        getLyrics()     : LRCLIB search → { synced[], plain, source }
-   ├─ /api/stream?t=…    → signed relay of the audio-only MP4 (Range passthrough, re-resolves once on 403/410)
-   └─ /api/hls?t=…       → signed relay of HLS master/variant playlists (URLs rewritten to /api/hls) and TS segments
+   ├─ /api/player?v=ID   resolvePlayer()  → audio-only AAC URL + HLS master URL
+   │                     getLyrics()      → synced or plain lyrics from LRCLIB
+   ├─ /api/stream?t=…    signed relay for the audio-only MP4 (Range passthrough, one retry on 403 or 410)
+   └─ /api/hls?t=…       signed relay for HLS playlists and segments, URLs rewritten in place
 ```
 
-- **Why a server proxy?** youtubei.googleapis.com rejects cross-origin browser preflights, and googlevideo.com sends no `Access-Control-Allow-Origin`. Tokens are HMAC-SHA256 signed (`src/lib/token.ts`) and restricted to `https://*.googlevideo.com`; the browser never talks to YouTube directly.
-- **Audio-only path** uses the adaptive AAC (`mp4a`, ~128 kbps) format with a native `<audio>` element, so there is no video download and no video element on screen.
-- **Video path** uses the HLS master from `IOS_PRODUCER` (the only InnerTube client found to serve full-range media without a BotGuard token) via `hls.js` (MSE) or native HLS on Safari.
-- **Lyrics** come from LRCLIB queried server-side with a cascade (track+artist → track → free text), scored on synced/plain/instrumental + duration proximity.
+The browser never calls YouTube directly. youtubei.googleapis.com refuses cross-origin preflights and googlevideo.com sends no CORS headers, so the server fetches on the browser's behalf. Every media URL carries an HMAC-SHA256 token that names the upstream host and is rejected unless it points at `*.googlevideo.com`.
 
-### Key files
+Audio mode uses the adaptive AAC stream (about 128 kbps) in a plain `<audio>` element. No video is downloaded and no `<video>` is on the page until you ask for it. Video mode loads the HLS master, played through hls.js or natively on Safari.
+
+Lyrics are looked up server side with a few query attempts: title and artist, then title, then free text. Results are scored on whether they are synced, their length match, and how close their duration is to the track.
+
+### Files worth knowing
 
 | Path | Role |
 | --- | --- |
-| `src/lib/innertube.ts` | Client definitions (ANDROID_VR, IOS_PRODUCER, IOS), feed parser, search, `resolvePlayer` |
+| `src/lib/innertube.ts` | InnerTube clients (IOS_PRODUCER, IOS, ANDROID_VR), feed and search parsing, `resolvePlayer` |
 | `src/lib/lyrics.ts` | LRCLIB lookup and scoring |
-| `src/lib/music.ts` | Title cleaning, `parseLrc`, `formatTime`, song heuristics |
+| `src/lib/music.ts` | Title cleaning, `parseLrc`, `formatTime` |
 | `src/lib/shelves.ts` | Home shelf definitions and filtering |
-| `src/lib/token.ts` | Signed stream/HLS tokens and upstream allow-list |
+| `src/lib/token.ts` | Signed stream tokens and the upstream allow list |
 | `src/lib/upstream.ts` | Header passthrough and m3u8 rewriting |
 | `src/app/api/{player,stream,hls}/route.ts` | API routes |
-| `src/components/PlayerProvider.tsx` | Queue, audio/video engine, mode switching, Media Session, liked/recent |
-| `src/components/NowPlaying.tsx` | Player pane (desktop aside / mobile sheet), lyrics, PiP |
-| `src/components/{Shell,MiniPlayer,SearchBox,TrackCards,LibraryViews,SearchViews}.tsx` | App chrome and page widgets |
-| `src/app/globals.css` | Design tokens and all layout (Hallmark stamp on line 1) |
-| `public/{manifest.webmanifest,sw.js,icons/*}` | PWA assets (`scripts/gen-icons.mjs` regenerates icons) |
+| `src/components/PlayerProvider.tsx` | Queue, audio and video engines, mode switching, Media Session, liked and recent |
+| `src/components/NowPlaying.tsx` | Player pane: desktop rail and mobile sheet, lyrics, PiP |
+| `src/components/Shell.tsx`, `MiniPlayer.tsx`, `TrackCards.tsx` | App frame and cards |
+| `src/app/globals.css` | Design tokens and layout |
+| `public/{manifest.webmanifest,sw.js,icons/*,og.png}` | PWA and sharing assets |
+| `scripts/gen-icons.mjs` | Regenerates every icon and the Open Graph image |
 
-## Local development
+## Run it locally
 
 ```bash
 npm install
-printf 'ULTRA_SECRET=%s\n' "$(openssl rand -hex 32)" > .env.local   # required; any ≥16-char random string
-npm run dev            # http://localhost:3000
-npm run build && npm run start
-npm run typecheck
+printf 'LILTRA_SECRET=%s\n' "$(openssl rand -hex 32)" > .env.local
+npm run dev
 ```
 
-`ULTRA_SECRET` signs stream tokens. In production it is mandatory (the app throws without it); a known dev-only fallback exists solely for `NODE_ENV !== "production"`. Never commit `.env.local`.
-
-## Deploying to Vercel
+Open http://localhost:3000. `LILTRA_SECRET` signs media tokens and must be at least 16 characters. It is required in production and the app throws without it. Development falls back to a throwaway value. The older name `ULTRA_SECRET` still works if you already have one set.
 
 ```bash
-vercel link --yes --project youtube-ultra
-printf '%s' "<secret>" | vercel env add ULTRA_SECRET production
+npm run typecheck
+npm run build && npm run start
+npm run icons     # redraw the icon set after editing scripts/gen-icons.mjs
+```
+
+## Deploy to Vercel
+
+```bash
+vercel link --yes --project liltra
+printf '%s' "<secret>" | vercel env add LILTRA_SECRET production
 vercel --prod
 ```
 
-Set `NEXT_PUBLIC_SITE_URL` to the final URL if you want canonical Open Graph metadata (optional).
+Set `NEXT_PUBLIC_SITE_URL` once a custom domain is live so canonical and sharing links follow it.
 
-Optional: `YOUTUBE_COOKIE` (a `Cookie` header value from a signed-in youtube.com session) is attached only to InnerTube `/player` requests. See the bot-check limitation below.
+Optional: `YOUTUBE_COOKIE` is a `Cookie` header value copied from a signed in youtube.com session. It is sent only with InnerTube `/player` requests. Read the next section before relying on it.
 
-Live: https://youtube-ultra-ten.vercel.app · Source: https://github.com/ggogogohub/youtube-ultra
+## Limits
 
-## Notes and limits
+**YouTube asks for a sign in on most videos.** As of December 2026 the InnerTube `/player` endpoint answers `LOGIN_REQUIRED` ("Sign in to confirm you're not a bot") to anonymous requests for nearly every video. This was tested from Vercel in seven regions and from a home connection, across eight InnerTube clients, three YouTube hosts, six public API keys, and a BotGuard token bound to the request. Only allow listed videos such as `dQw4w9WgXcQ` resolve without a session. When it happens the API returns 502 and the player says "YouTube is asking for a sign-in check from this network right now. Try another song." Nothing is faked. An operator can supply `YOUTUBE_COOKIE` to lift the check for their own deployment. Search, shelves, lyrics lookup and the interface all work without it.
 
-- **YouTube sign-in check (open limitation, observed 2026-12-26).** YouTube's InnerTube `/player` now answers `LOGIN_REQUIRED` ("Sign in to confirm you're not a bot") to anonymous requests for nearly every video — from Vercel (all regions tried, Node and Edge runtimes), from this development machine, and with every client tried (IOS_PRODUCER, IOS, ANDROID_VR, WEB, MWEB, WEB_EMBEDDED_PLAYER, TVHTML5, TVHTML5_SIMPLY_EMBEDDED_PLAYER, ANDROID), every public API key, three YouTube hosts, and a BotGuard WebPO token bound to the request's visitor data. Only allow-listed videos (e.g. `dQw4w9WgXcQ`) resolve anonymously. When it happens the app returns HTTP 502 and the player shows "YouTube is asking for a sign-in check from this network right now. Try another song." — nothing is faked or bypassed. Escape hatch for an operator: set `YOUTUBE_COOKIE` in the server environment to a signed-in session's cookie header; it is sent only on `/player` calls. Search, shelves and the home feed still work anonymously.
-- Uses YouTube's unofficial InnerTube endpoints; they can change without notice. If playback starts failing for everything, `resolvePlayer` in `src/lib/innertube.ts` is the place to update clients/context.
-- Video mode needs an HLS stream; if a video has none, the player stays in audio mode and says so.
-- Lyrics depend on LRCLIB's catalogue: instrumental tracks and very new or obscure releases may have no lyrics. The player says so instead of faking them.
-- The relay proxies media through Vercel Functions; check your plan's bandwidth and function-duration limits before heavy use. Segments are returned with `Cache-Control: private, max-age=3600, immutable`.
-- No login, no downloads, no playlists beyond Liked/Recent (device-local).
-- Picture-in-Picture requires a browser that supports the API and a playing video.
+**InnerTube is undocumented.** Google can change it at any time. If playback breaks for everything at once, `resolvePlayer` in `src/lib/innertube.ts` is where clients and context are set.
+
+**Video needs HLS.** If a video has no HLS stream, the player stays in audio mode and tells you.
+
+**Lyrics depend on LRCLIB.** Instrumentals, brand new releases and obscure tracks may have none. The panel says so instead of showing empty lines.
+
+**Bandwidth.** Audio and video pass through Vercel Functions. Check your plan's limits before sharing the link widely. Segments are sent with `Cache-Control: private, max-age=3600, immutable`.
+
+**Picture in Picture** needs a browser that supports it and a playing video.
 
 ## Verification
 
-- Server routes checked against the local production build: `/api/player` (audio + HLS + synced lyrics), `/api/stream` (206 for `bytes=0-1023`, far range at 3 MB, full 3.4 MB open range), `/api/hls` (master and variant playlists fully rewritten, zero raw googlevideo URLs, segments relayed as `video/mp2t`), invalid token/id → 400.
-- Browser flows checked in Chrome (desktop 1440×900, tablet 820×1180, phone 390×844): audio-only play with spinning record and live lyrics, toggle to video and back preserving position, synced lyric highlight + click-to-seek, search, like → Liked, Recent, mini player open/close, next/previous, pause/resume, client-side navigation keeps audio playing. Screenshots under `build/screens/` (git-ignored).
-- `npx tsc --noEmit` clean; `next build` clean; Hallmark sloplint on `globals.css`: 0 FAIL (spacing-scale reflexes waived).
-- Live deployment (https://youtube-ultra-ten.vercel.app, 2026-12-26): `/` 200, `/search?q=the+weeknd` 200, `/liked` 200, `/manifest.webmanifest` 200; `/api/player?v=dQw4w9WgXcQ` 200 → audio + HLS + 46 synced lyric lines; `/api/stream` Range `0-1023` → 206 `audio/mp4` `bytes 0-1023/3449447`; `/api/hls` master 200 with every URI rewritten to `/api/hls?t=…` (0 raw googlevideo URLs); other videos → 502 with the sign-in-check message, confirmed in the live page notice.
+- `npx tsc --noEmit` passes. `next build` passes.
+- API routes on a local production build: `/api/player` returned audio, HLS and 46 synced lyric lines for `dQw4w9WgXcQ`; `/api/stream` answered 206 for `bytes=0-1023`, for a range around 3 MB, and for an open range; `/api/hls` returned master and variant playlists with every URL rewritten to `/api/hls?t=…` and no raw googlevideo links. Bad tokens and bad ids return 400.
+- Browser checks in Chrome at 1440×900 and 500×806: audio playback with the active card ring and equalizer, synced lyric highlight and click to seek, search with cleaned titles, mobile grid, floating mini player, tab bar, mobile player sheet, no console errors.
+- Lighthouse on the production build (desktop, navigation): Accessibility 100, Best Practices 100, SEO 100, Agentic Browsing 100, with 51 audits passed and none failed.
+- Live checks on `liltra-music.vercel.app`: home, search, liked, recent, manifest, icons, `/api/player?v=dQw4w9WgXcQ` (200 with audio, HLS and synced lyrics), `/api/stream` range request (206), `/api/hls` master playlist with rewritten URLs. Gated videos return 502 with the sign in message shown in the player.

@@ -1,4 +1,6 @@
-import { HeroPlay, Shelf } from "@/components/TrackCards";
+import Link from "next/link";
+
+import { Featured, HeroPlay, Shelf } from "@/components/TrackCards";
 import { getShelves } from "@/lib/shelves";
 
 export const revalidate = 1800;
@@ -10,21 +12,28 @@ export default async function HomePage() {
 
   return (
     <div className="page">
-      <header className="home-head">
-        <div>
+      <header className="hero">
+        <div className="hero-copy">
+          <p className="eyebrow">Free to play · No account</p>
           <h1 className="display">Just listen.</h1>
-          <p className="lede">Ad-free music that starts audio only. Turn video on whenever you want it.</p>
+          <p className="lede">Music that starts without the video. Turn the picture on whenever you want it, and follow every line as it lands.</p>
+          <div className="hero-actions">
+            <HeroPlay items={lead?.items ?? []} />
+            <Link className="btn-ghost" href="/search">
+              Find a song
+            </Link>
+          </div>
         </div>
-        <HeroPlay items={lead?.items ?? []} />
+        {lead ? <Featured items={lead.items} /> : null}
       </header>
 
       {ordered.length === 0 ? (
         <div className="empty">
           <h2>Nothing to play just yet</h2>
           <p>The music feed did not answer. Refresh in a moment, or search for a song or artist instead.</p>
-          <a className="btn-primary btn-small" href="/search">
+          <Link className="btn-primary btn-small" href="/search">
             Open search
-          </a>
+          </Link>
         </div>
       ) : (
         ordered.map((shelf) => <Shelf key={shelf.id} shelf={shelf} />)

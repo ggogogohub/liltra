@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import type { ReactNode } from "react";
 
-import { Icons } from "./icons";
+import { BrandMark, Icons } from "./icons";
 import { MiniPlayer } from "./MiniPlayer";
 import { NowPlaying } from "./NowPlaying";
 
@@ -24,13 +24,9 @@ export function Shell({ children }: { children: ReactNode }) {
   return (
     <div className="app">
       <aside className="side">
-        <Link className="brand" href="/" aria-label="YouTube Ultra home">
-          <span className="brand-mark">
-            <Icons.Play />
-          </span>
-          <span className="brand-name">
-            YouTube <strong>Ultra</strong>
-          </span>
+        <Link className="brand" href="/" aria-label="Liltra home">
+          <BrandMark className="brand-mark" />
+          <span className="brand-name">Liltra</span>
         </Link>
         <nav className="nav" aria-label="Primary">
           {NAV.map(({ href, label, Icon }) => (
@@ -40,7 +36,10 @@ export function Shell({ children }: { children: ReactNode }) {
             </Link>
           ))}
         </nav>
-        <p className="side-foot">Audio first. Video when you ask. Lyrics in time with the music.</p>
+        <div className="side-foot">
+          <p className="side-note">Audio first. Video when you want it. Lyrics that keep time.</p>
+          <p className="side-credit">Streams relayed from YouTube · Lyrics by LRCLIB</p>
+        </div>
       </aside>
 
       <main className="main" id="main">

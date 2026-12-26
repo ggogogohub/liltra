@@ -2,8 +2,8 @@
 
 import { useEffect, useState, type CSSProperties } from "react";
 
-import { formatTime } from "@/lib/music";
-import { Icons } from "./icons";
+import { cleanAuthor, cleanTitle, formatTime } from "@/lib/music";
+import { BrandMark, Equalizer, Icons } from "./icons";
 import { LyricsPanel } from "./LyricsPanel";
 import { usePlayer } from "./PlayerProvider";
 
@@ -16,6 +16,9 @@ export function NowPlaying() {
   const fill = trackDuration > 0 ? Math.min(100, (progress / trackDuration) * 100) : 0;
   const likedNow = Boolean(current && liked.some((t) => t.id === current.id));
   const isLive = Boolean(meta?.isLive);
+  const art = meta?.thumbnail ?? current?.thumbnail;
+  const title = current ? cleanTitle(meta?.title ?? current.title) : "Nothing playing";
+  const author = current ? cleanAuthor(meta?.author ?? current.author) : "Pick a song to start listening.";
 
   useEffect(() => {
     setPipReady(typeof document !== "undefined" && document.pictureInPictureEnabled === true);
@@ -58,7 +61,18 @@ export function NowPlaying() {
   const playState = loading ? "loading" : playing ? "playing" : "paused";
 
   return (
-    <section className="now" data-open={expanded} data-video={videoShowing} aria-label="Now playing">
+    <section
+      className="now"
+      data-open={expanded}
+      data-video={videoShowing}
+      data-playing={playing}
+      data-idle={!current}
+      aria-label="Now playing"
+    >
+      {art && !videoShowing ? (
+        <div className="now-glow" aria-hidden="true" style={{ backgroundImage: `url(${art})` }} />
+      ) : null}
+
       <header className="now-top">
         <button type="button" className="icon-btn now-close" onClick={() => actions.setExpanded(false)} aria-label="Close player">
           <Icons.ChevronDown />
@@ -78,11 +92,17 @@ export function NowPlaying() {
 
       <div className="now-scroll">
         <div className="stage">
-          <div className="record" data-spin={playing && !videoShowing} data-idle={!current}>
-            <div className={`record-face${current ? "" : " record-idle"}`}>
-              {current ? <img src={current.thumbnail} alt="" width={200} height={200} /> : <Icons.Play />}
-            </div>
-            {current && !videoShowing ? <span className="record-hole" aria-hidden="true" /> : null}
+          <div className="cover" data-idle={!current} hidden={videoShowing}>
+            {current ? (
+              <img src={meta?.thumbnail ?? current.thumbnail} alt="" width={600} height={600} decoding="async" />
+            ) : (
+              <BrandMark className="cover-brand" />
+            )}
+            {current ? (
+              <span className="cover-eq">
+                <Equalizer active={playing} />
+              </span>
+            ) : null}
           </div>
           <video
             ref={videoRef}
@@ -97,9 +117,9 @@ export function NowPlaying() {
         <div className="now-meta">
           <div className="now-text">
             <h1 className="now-title" data-empty={!current}>
-              {current ? (meta?.title ?? current.title) : "Nothing playing"}
+              {title}
             </h1>
-            <p className="now-author">{current ? (meta?.author ?? current.author) : "Pick a song to start listening."}</p>
+            <p className="now-author">{author}</p>
           </div>
           <button
             type="button"

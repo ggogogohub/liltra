@@ -12,10 +12,11 @@ export interface StreamPayload {
 }
 
 function secret(): string {
-  const value = process.env.ULTRA_SECRET;
+  // LILTRA_SECRET is the new name; ULTRA_SECRET keeps existing deployments signing without a flag day.
+  const value = process.env.LILTRA_SECRET || process.env.ULTRA_SECRET;
   if (value && value.length >= 16) return value;
-  if (process.env.NODE_ENV !== "production") return "youtube-ultra-local-dev-secret";
-  throw new Error("ULTRA_SECRET is not configured");
+  if (process.env.NODE_ENV !== "production") return "liltra-local-dev-secret";
+  throw new Error("LILTRA_SECRET is not configured");
 }
 
 function signature(body: string): string {

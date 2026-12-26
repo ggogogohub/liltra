@@ -13,13 +13,15 @@ import {
   type RefObject,
 } from "react";
 
+import { cleanAuthor, cleanTitle } from "@/lib/music";
 import type { PlayerResponse, Track } from "@/lib/types";
 
 export type Mode = "audio" | "video";
 
-const LIKED_KEY = "ultra.liked.v1";
-const RECENT_KEY = "ultra.recent.v1";
-const MODE_KEY = "ultra.mode.v1";
+const LIKED_KEY = "liltra.liked.v1";
+const RECENT_KEY = "liltra.recent.v1";
+const MODE_KEY = "liltra.mode.v1";
+const LEGACY_PREFIX = "ultra.";
 const MAX_RECENT = 40;
 
 interface PlayerActions {
@@ -61,7 +63,9 @@ const PlayerContext = createContext<PlayerContextValue | null>(null);
 
 function readList(key: string): Track[] {
   try {
-    const raw = window.localStorage.getItem(key);
+    // Libraries saved before the rename live under the old "ultra." prefix; read them once so nobody loses their likes.
+    const legacy = `${LEGACY_PREFIX}${key.slice("liltra.".length)}`;
+    const raw = window.localStorage.getItem(key) ?? window.localStorage.getItem(legacy);
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -430,7 +434,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
     const storedMode = (() => {
       try {
-        return window.localStorage.getItem(MODE_KEY);
+        return window.localStorage.getItem(MODE_KEY) ?? window.localStorage.getItem(`${LEGACY_PREFIX}mode.v1`);
       } catch {
         return null;
       }
@@ -586,9 +590,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (typeof navigator === "undefined" || !("mediaSession" in navigator) || !meta) return;
     const session = navigator.mediaSession;
     session.metadata = new MediaMetadata({
-      title: meta.title,
-      artist: meta.author,
-      album: mode === "video" ? "YouTube Ultra, video" : "YouTube Ultra, audio only",
+      title: cleanTitle(meta.title),
+      artist: cleanAuthor(meta.author),
+      album: mode === "video" ? "Liltra · Video" : "Liltra · Audio",
       artwork: [{ src: meta.thumbnail, sizes: "512x512", type: "image/jpeg" }],
     });
     const handlers: Array<[MediaSessionAction, MediaSessionActionHandler | null]> = [
