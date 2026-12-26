@@ -21,6 +21,7 @@ export type Mode = "audio" | "video";
 const LIKED_KEY = "liltra.liked.v1";
 const RECENT_KEY = "liltra.recent.v1";
 const MODE_KEY = "liltra.mode.v1";
+const AUTOPLAY_KEY = "liltra.autoplay.v1";
 const LEGACY_PREFIX = "ultra.";
 const MAX_RECENT = 40;
 
@@ -116,6 +117,7 @@ interface PlayerActions {
   setExpanded: (open: boolean) => void;
   toggleShuffle: () => void;
   toggleRepeat: () => void;
+  toggleAutoplay: () => void;
   toggleLike: (track: Track) => void;
   retry: () => void;
 }
@@ -133,6 +135,7 @@ interface PlayerContextValue {
   expanded: boolean;
   shuffle: boolean;
   repeat: boolean;
+  autoplay: boolean;
   liked: Track[];
   recent: Track[];
   videoShowing: boolean;
@@ -185,6 +188,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const [expanded, setExpanded] = useState(false);
   const [shuffle, setShuffle] = useState(false);
   const [repeat, setRepeat] = useState(false);
+  const [autoplay, setAutoplay] = useState(true);
   const [liked, setLiked] = useState<Track[]>([]);
   const [recent, setRecent] = useState<Track[]>([]);
   const [videoShowing, setVideoShowing] = useState(false);
@@ -213,9 +217,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const relayRetryRef = useRef<number | null>(null);
   // True after the screen-lock handover dropped video to the audio stream, so foregrounding can restore video.
   const bgDroppedRef = useRef(false);
+  const radioBusyRef = useRef(false);
+  // The track the latest continuation fetch belongs to; reset when a fresh queue starts.
+  const radioForRef = useRef<string | null>(null);
 
-  const stateRef = useRef({ mode, queue, current, meta, playing, shuffle, repeat, time, error, loading, duration, embedActive });
-  stateRef.current = { mode, queue, current, meta, playing, shuffle, repeat, time, error, loading, duration, embedActive };
+  const stateRef = useRef({ mode, queue, current, meta, playing, shuffle, repeat, autoplay, time, error, loading, duration, embedActive });
+  stateRef.current = { mode, queue, current, meta, playing, shuffle, repeat, autoplay, time, error, loading, duration, embedActive };
 
   const destroyHls = useCallback(() => {
     if (hlsRef.current) {
@@ -604,6 +611,49 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     [attemptRelayHandover, stopRelayRetry],
   );
 
+  // Similar-songs continuation: appends YouTube's watch-next picks for a track to the end of the
+  // queue. Guarded per track so the prefetch and the track-end handler cannot stack fetches.
+  const fetchContinuation = useCallback(async (trackId: string): Promise<number> => {
+    if (radioBusyRef.current || radioForRef.current === trackId) return 0;
+    radioBusyRef.current = true;
+    radioForRef.current = trackId;
+    try {
+      const res = await fetch(`/api/radio?v=${encodeURIComponent(trackId)}`);
+      if (!res.ok) {
+        radioForRef.current = null; // A failed fetch may be retried by a later trigger.
+        return 0;
+      }
+      const body = (await res.json()) as { items?: Track[] };
+      const items = Array.isArray(body.items) ? body.items : [];
+      const q = stateRef.current.queue;
+      const known = new Set(q.map((t) => t.id));
+      const fresh = items.filter((t) => !known.has(t.id)).slice(0, 12);
+      if (fresh.length === 0) return 0;
+      const nextQueue = [...q, ...fresh];
+      setQueue(nextQueue);
+      stateRef.current.queue = nextQueue;
+      return fresh.length;
+    } catch {
+      radioForRef.current = null;
+      return 0;
+    } finally {
+      radioBusyRef.current = false;
+    }
+  }, []);
+
+  // Prefetch the continuation while the last-but-one track is still playing, so the queue is
+  // already longer by the time the listener reaches its end.
+  const ensureContinuationFor = useCallback(
+    (track: Track) => {
+      if (!stateRef.current.autoplay) return;
+      const q = stateRef.current.queue;
+      const idx = q.findIndex((t) => t.id === track.id);
+      if (idx < 0 || q.length - 1 - idx > 1) return;
+      void fetchContinuation(track.id);
+    },
+    [fetchContinuation],
+  );
+
   const loadTrack = useCallback(
     async (track: Track, autoplay: boolean, startAt = 0) => {
       const token = ++loadTokenRef.current;
@@ -635,6 +685,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       stateRef.current.meta = null;
       setCurrent(track);
       addRecent(track);
+      ensureContinuationFor(track);
 
       // Phones get YouTube's player first, created inside the tap itself: iOS only lets media start
       // with sound while the user gesture is still active, so waiting for the relay first costs a tap.
@@ -690,7 +741,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setPlaying(false);
       setError(data?.error ?? "This track could not be loaded.");
     },
-    [addRecent, destroyEmbed, destroyHls, fetchLyrics, scheduleRelayRetry, startAudio, startEmbed, startVideo, stopRelayRetry],
+    [addRecent, destroyEmbed, destroyHls, ensureContinuationFor, fetchLyrics, scheduleRelayRetry, startAudio, startEmbed, startVideo, stopRelayRetry],
   );
 
   // MARK: navigation actions
@@ -743,6 +794,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     (tracks: Track[], startIndex = 0) => {
       if (tracks.length === 0) return;
       const index = Math.max(0, Math.min(startIndex, tracks.length - 1));
+      radioForRef.current = null; // A fresh queue re-arms the continuation for its own last tracks.
       setQueue(tracks);
       stateRef.current.queue = tracks;
       void loadTrack(tracks[index], true);
@@ -888,6 +940,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (track) void loadTrack(track, true, 0);
   }, [loadTrack]);
 
+  const toggleAutoplay = useCallback(() => {
+    setAutoplay((prev) => {
+      const nextValue = !prev;
+      try {
+        window.localStorage.setItem(AUTOPLAY_KEY, nextValue ? "1" : "0");
+      } catch {
+        // The in-memory choice still applies for this session.
+      }
+      return nextValue;
+    });
+  }, []);
+
   const toggleLike = useCallback((track: Track) => {
     setLiked((prev) => {
       const next = prev.some((t) => t.id === track.id) ? prev.filter((t) => t.id !== track.id) : [track, ...prev];
@@ -991,6 +1055,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
     setLiked(readList(LIKED_KEY));
     setRecent(readList(RECENT_KEY));
+    try {
+      if (window.localStorage.getItem(AUTOPLAY_KEY) === "0") setAutoplay(false);
+    } catch {
+      // Autoplay simply stays on for this session.
+    }
 
     // Phones start the YouTube player inside the tap, so the player is built ahead of time.
     if (isTouchDevice()) ensureEmbedPlayer();
@@ -1062,6 +1131,27 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }
   endedRef.current = () => {
     const { queue: q, current: c, repeat: rep, shuffle: sh } = stateRef.current;
+    // Queue exhausted: fetch a similar-songs continuation and keep playing, radio-style.
+    // Returns false when autoplay is off, leaving the caller to stop as before.
+    const continueWithRadio = (): boolean => {
+      if (!stateRef.current.autoplay || !c) return false;
+      if (radioBusyRef.current) {
+        // The prefetch is still in flight; give it a moment, then advance if it landed.
+        window.setTimeout(() => {
+          const qNow = stateRef.current.queue;
+          const cNow = stateRef.current.current;
+          const iNow = cNow ? qNow.findIndex((t) => t.id === cNow.id) : -1;
+          if (iNow >= 0 && iNow < qNow.length - 1) nextRef.current();
+          else setPlaying(false);
+        }, 1500);
+        return true;
+      }
+      void fetchContinuation(c.id).then((added) => {
+        if (added > 0) nextRef.current();
+        else setPlaying(false);
+      });
+      return true;
+    };
     if (stateRef.current.embedActive) {
       const player = ytPlayerRef.current;
       if (rep && player) {
@@ -1071,6 +1161,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
       const index = c ? q.findIndex((t) => t.id === c.id) : -1;
       if (q.length <= 1 || (!sh && index === q.length - 1)) {
+        if (continueWithRadio()) return;
         setPlaying(false);
         return;
       }
@@ -1084,11 +1175,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       return;
     }
     if (q.length <= 1) {
+      if (continueWithRadio()) return;
       setPlaying(false);
       return;
     }
     const index = c ? q.findIndex((t) => t.id === c.id) : -1;
     if (!sh && index === q.length - 1) {
+      if (continueWithRadio()) return;
       setPlaying(false);
       return;
     }
@@ -1211,10 +1304,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setExpanded,
       toggleShuffle: () => setShuffle((v) => !v),
       toggleRepeat: () => setRepeat((v) => !v),
+      toggleAutoplay,
       toggleLike,
       retry,
     }),
-    [playQueue, toggle, next, prev, seek, setMode, toggleLike, retry],
+    [playQueue, toggle, next, prev, seek, setMode, toggleAutoplay, toggleLike, retry],
   );
 
   const value = useMemo<PlayerContextValue>(
@@ -1231,6 +1325,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       expanded,
       shuffle,
       repeat,
+      autoplay,
       liked,
       recent,
       // Only Video mode shows the picture; in Audio mode the embed keeps playing, hidden behind the artwork.
@@ -1242,7 +1337,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       videoRef,
       actions,
     }),
-    [current, meta, queue, mode, playing, loading, error, time, duration, expanded, shuffle, repeat, liked, recent, videoShowing, embedActive, lyrics, actions],
+    [current, meta, queue, mode, playing, loading, error, time, duration, expanded, shuffle, repeat, autoplay, liked, recent, videoShowing, embedActive, lyrics, actions],
   );
 
   return (

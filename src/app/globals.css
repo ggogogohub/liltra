@@ -964,6 +964,10 @@ a {
   align-items: flex-start; /* without this Safari stretches .cover and drops its aspect-ratio */
   flex: 0 0 auto;
   width: 100%;
+  /* Shares the pane's spare height with the meta row's own auto margin, so on desktop the
+     artwork sits centred in the space instead of leaving it all pooled above the title.
+     The phone sheet resets this to 0 — its artwork stays at the top. */
+  margin-top: auto;
 }
 
 .cover {
@@ -1305,6 +1309,14 @@ a {
   min-height: 32px;
 }
 
+.now-tools-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
 .now-status {
   color: var(--paper-faint);
   font-size: 12.5px;
@@ -1335,6 +1347,12 @@ a {
 .chip-btn:hover {
   background: var(--surface-3);
   border-color: var(--accent-line);
+}
+
+.chip-btn[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--paper);
 }
 
 .chip-btn svg {
@@ -1854,6 +1872,11 @@ a {
   .now-scroll {
     gap: 10px;
     padding: 8px 18px calc(20px + env(safe-area-inset-bottom));
+  }
+
+  /* The phone sheet keeps its artwork at the top; only the desktop pane centres it (base rule). */
+  .stage {
+    margin-top: 0;
   }
 
   .cover {

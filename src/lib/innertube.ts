@@ -94,7 +94,7 @@ export const PLAYER_USER_AGENT = IOS_PRODUCER.ua;
 const SESSION_COOKIE = process.env.YOUTUBE_COOKIE?.trim() || "";
 
 async function innertube(
-  endpoint: "player" | "search" | "browse",
+  endpoint: "player" | "search" | "browse" | "next",
   body: unknown,
   client: ClientDef,
   revalidate?: number,
@@ -202,7 +202,7 @@ export function parseFeed(root: Json, limit = 40): Track[] {
     }
     if (!isRecord(node)) return;
     for (const [key, value] of Object.entries(node)) {
-      if ((key === "compactVideoRenderer" || key === "videoRenderer") && isRecord(value)) {
+      if ((key === "compactVideoRenderer" || key === "videoRenderer" || key === "playlistPanelVideoRenderer") && isRecord(value)) {
         const track = rendererToTrack(value);
         if (track && !seen.has(track.id)) {
           seen.add(track.id);
@@ -228,6 +228,15 @@ export async function getHomeFeed(): Promise<Track[]> {
 export async function searchVideos(query: string, limit = 28): Promise<Track[]> {
   const data = await innertube("search", { context: ANDROID_VR.context, query }, ANDROID_VR, SEARCH_TTL);
   return parseFeed(data, limit);
+}
+
+/**
+ * YouTube's own watch-next suggestions for a track — the same related list its apps turn into
+ * autoplay/radio. Powers both the "similar next" continuation and the personalised home shelf.
+ */
+export async function getRelated(videoId: string): Promise<Track[]> {
+  const data = await innertube("next", { context: ANDROID_VR.context, videoId, racyCheckOk: true }, ANDROID_VR);
+  return parseFeed(data, 24).filter((track) => track.id !== videoId);
 }
 
 // MARK: player resolution

@@ -26,9 +26,10 @@ function readTracks(key: string): Track[] {
   }
 }
 
-function seedArtists(recent: Track[], liked: Track[]): string[] {
+function seedArtists(liked: Track[], recent: Track[]): string[] {
   const seeds: string[] = [];
-  for (const track of [...recent, ...liked]) {
+  // Liked artists are the strongest signal, so they seed first; recent plays follow.
+  for (const track of [...liked, ...recent]) {
     const artist = cleanAuthor(typeof track.author === "string" ? track.author : "");
     if (artist.length < 2 || artist.length > 50) continue;
     if (seeds.some((s) => s.toLowerCase() === artist.toLowerCase())) continue;
@@ -38,27 +39,68 @@ function seedArtists(recent: Track[], liked: Track[]): string[] {
   return seeds;
 }
 
-/** Home shelves built from what this device has played and liked; nothing leaves the device except artist names as search seeds. */
+function interleave(lists: Track[][]): Track[] {
+  const merged: Track[] = [];
+  const seen = new Set<string>();
+  const longest = Math.max(0, ...lists.map((list) => list.length));
+  for (let i = 0; i < longest; i += 1) {
+    for (const list of lists) {
+      const track = list[i];
+      if (track && !seen.has(track.id)) {
+        seen.add(track.id);
+        merged.push(track);
+      }
+    }
+  }
+  return merged;
+}
+
+/** Home shelves built from what this device has played and liked; nothing leaves the device except artist names as search seeds and the ids of top tracks for similar-song lookups. */
 export function ForYou() {
   const [recent, setRecent] = useState<Track[]>([]);
   const [suggested, setSuggested] = useState<ShelfData | null>(null);
 
   useEffect(() => {
     const played = readTracks(RECENT_KEY);
-    const liked = readTracks(LIKED_KEY);
+    const likedTracks = readTracks(LIKED_KEY);
     setRecent(played.slice(0, 12));
-    const seeds = seedArtists(played, liked);
-    if (seeds.length === 0) return;
-    const exclude = [...new Set([...played, ...liked].map((t) => t.id))].slice(0, 80);
+    const exclude = [...new Set([...played, ...likedTracks].map((t) => t.id))].slice(0, 80);
     const controller = new AbortController();
-    fetch(`/api/for-you?seeds=${encodeURIComponent(seeds.join(","))}&exclude=${exclude.join(",")}`, { signal: controller.signal })
-      .then((res) => (res.ok ? (res.json() as Promise<{ items?: Track[] }>) : null))
-      .then((body) => {
-        if (body?.items?.length) setSuggested({ id: "for-you", kind: "song", title: "Made for you", items: body.items });
-      })
-      .catch(() => {
-        // Suggestions are optional; the rest of home still works without history-driven shelves.
+    const { signal } = controller;
+    const fetchItems = (url: string): Promise<Track[]> =>
+      fetch(url, { signal })
+        .then((res) => (res.ok ? (res.json() as Promise<{ items?: Track[] }>) : null))
+        .then((body) => body?.items ?? [])
+        .catch(() => []);
+
+    const jobs: Array<Promise<Track[]>> = [];
+    // Similar songs for the listener's own top tracks (liked first) — the strongest signal,
+    // ahead of the broader artist searches below.
+    const seedTracks: Track[] = [];
+    for (const track of [...likedTracks, ...played]) {
+      if (!seedTracks.some((s) => s.id === track.id)) seedTracks.push(track);
+      if (seedTracks.length >= 3) break;
+    }
+    for (const seed of seedTracks) {
+      jobs.push(fetchItems(`/api/radio?v=${encodeURIComponent(seed.id)}`));
+    }
+    const artists = seedArtists(likedTracks, played);
+    if (artists.length > 0) {
+      jobs.push(fetchItems(`/api/for-you?seeds=${encodeURIComponent(artists.join(","))}&exclude=${exclude.join(",")}`));
+    }
+    if (jobs.length > 0) {
+      void Promise.all(jobs).then((lists) => {
+        const seen = new Set<string>(exclude);
+        const merged: Track[] = [];
+        for (const track of interleave(lists)) {
+          if (seen.has(track.id)) continue;
+          seen.add(track.id);
+          merged.push(track);
+          if (merged.length >= 16) break;
+        }
+        if (merged.length > 0) setSuggested({ id: "for-you", kind: "song", title: "Made for you", items: merged });
       });
+    }
     return () => controller.abort();
   }, []);
 

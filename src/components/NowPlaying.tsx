@@ -8,7 +8,7 @@ import { LyricsPanel } from "./LyricsPanel";
 import { usePlayer } from "./PlayerProvider";
 
 export function NowPlaying() {
-  const { current, meta, mode, playing, loading, error, time, duration, expanded, shuffle, repeat, liked, videoShowing, embedActive, embedHostRef, lyrics, hlsAvailable, videoRef, actions } = usePlayer();
+  const { current, meta, mode, playing, loading, error, time, duration, expanded, shuffle, repeat, autoplay, liked, videoShowing, embedActive, embedHostRef, lyrics, hlsAvailable, videoRef, actions } = usePlayer();
   const [pipReady, setPipReady] = useState(false);
   const [lyricsOpen, setLyricsOpen] = useState(false);
   // Lyrics belong to the Audio side of the player: a button on the artwork swaps it for the lyrics card.
@@ -243,12 +243,17 @@ export function NowPlaying() {
           ) : (
             <span className="now-status">{statusText}</span>
           )}
-          {videoShowing && !embedActive && pipReady ? (
-            <button type="button" className="chip-btn" onClick={() => void enterPictureInPicture()}>
-              <Icons.Pip />
-              Picture in picture
+          <span className="now-tools-actions">
+            <button type="button" className="chip-btn" aria-pressed={autoplay} onClick={actions.toggleAutoplay}>
+              Autoplay {autoplay ? "on" : "off"}
             </button>
-          ) : null}
+            {videoShowing && !embedActive && pipReady ? (
+              <button type="button" className="chip-btn" onClick={() => void enterPictureInPicture()}>
+                <Icons.Pip />
+                Picture in picture
+              </button>
+            ) : null}
+          </span>
         </div>
       </div>
     </section>
