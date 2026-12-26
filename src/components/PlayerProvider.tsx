@@ -1,0 +1,683 @@
+"use client";
+
+import type Hls from "hls.js";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
+
+import type { PlayerResponse, Track } from "@/lib/types";
+
+export type Mode = "audio" | "video";
+
+const LIKED_KEY = "ultra.liked.v1";
+const RECENT_KEY = "ultra.recent.v1";
+const MODE_KEY = "ultra.mode.v1";
+const MAX_RECENT = 40;
+
+interface PlayerActions {
+  playQueue: (tracks: Track[], startIndex?: number) => void;
+  toggle: () => void;
+  next: () => void;
+  prev: () => void;
+  seek: (seconds: number) => void;
+  setMode: (mode: Mode) => void;
+  setExpanded: (open: boolean) => void;
+  toggleShuffle: () => void;
+  toggleRepeat: () => void;
+  toggleLike: (track: Track) => void;
+  retry: () => void;
+}
+
+interface PlayerContextValue {
+  current: Track | null;
+  meta: PlayerResponse | null;
+  queue: Track[];
+  mode: Mode;
+  playing: boolean;
+  loading: boolean;
+  error: string | null;
+  time: number;
+  duration: number;
+  expanded: boolean;
+  shuffle: boolean;
+  repeat: boolean;
+  liked: Track[];
+  recent: Track[];
+  videoShowing: boolean;
+  hlsAvailable: boolean;
+  videoRef: RefObject<HTMLVideoElement | null>;
+  actions: PlayerActions;
+}
+
+const PlayerContext = createContext<PlayerContextValue | null>(null);
+
+function readList(key: string): Track[] {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is Track =>
+        typeof item === "object" && item !== null && typeof (item as Track).id === "string" && typeof (item as Track).title === "string",
+    );
+  } catch {
+    return [];
+  }
+}
+
+function writeList(key: string, value: unknown): void {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Private mode or a full quota: the in-memory list still works for this session.
+  }
+}
+
+export function PlayerProvider({ children }: { children: ReactNode }) {
+  const [current, setCurrent] = useState<Track | null>(null);
+  const [meta, setMeta] = useState<PlayerResponse | null>(null);
+  const [queue, setQueue] = useState<Track[]>([]);
+  const [mode, setModeState] = useState<Mode>("audio");
+  const [playing, setPlaying] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [time, setTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [expanded, setExpanded] = useState(false);
+  const [shuffle, setShuffle] = useState(false);
+  const [repeat, setRepeat] = useState(false);
+  const [liked, setLiked] = useState<Track[]>([]);
+  const [recent, setRecent] = useState<Track[]>([]);
+  const [videoShowing, setVideoShowing] = useState(false);
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const hlsRef = useRef<Hls | null>(null);
+  const loadTokenRef = useRef(0);
+  // "audio" or "video": which element the last load/switching action targeted.
+  const sourceRef = useRef<Mode>("audio");
+  // Timestamp captured when leaving one element for the other, applied once the new element is ready.
+  const resumeAtRef = useRef(0);
+  const switchingRef = useRef(false);
+
+  const stateRef = useRef({ mode, queue, current, meta, playing, shuffle, repeat, time, error, loading, duration });
+  stateRef.current = { mode, queue, current, meta, playing, shuffle, repeat, time, error, loading, duration };
+
+  const destroyHls = useCallback(() => {
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+  }, []);
+
+  const addRecent = useCallback((track: Track) => {
+    setRecent((prev) => [track, ...prev.filter((t) => t.id !== track.id)].slice(0, MAX_RECENT));
+  }, []);
+
+  // MARK: loading a track
+
+  const startAudio = useCallback(
+    (data: PlayerResponse, startAt: number, autoplay: boolean) => {
+      const audio = audioRef.current;
+      if (!audio || !data.audio) return;
+      destroyHls();
+      const video = videoRef.current;
+      if (video) {
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+      }
+      sourceRef.current = "audio";
+      setVideoShowing(false);
+      resumeAtRef.current = startAt;
+      audio.src = data.audio.url;
+      audio.load();
+      if (autoplay) {
+        void audio.play().catch((err: unknown) => {
+          if (switchingRef.current) return;
+          setLoading(false);
+          setPlaying(false);
+          setError(err instanceof Error && err.name === "NotAllowedError" ? "Tap play to start listening." : "Playback could not start. Try again.");
+        });
+      } else {
+        switchingRef.current = false;
+      }
+    },
+    [destroyHls],
+  );
+
+  const startVideo = useCallback(
+    async (data: PlayerResponse, startAt: number, autoplay: boolean): Promise<boolean> => {
+      const video = videoRef.current;
+      if (!video || !data.hls) return false;
+      const audio = audioRef.current;
+      audio?.pause();
+      destroyHls();
+      sourceRef.current = "video";
+      resumeAtRef.current = startAt;
+      setVideoShowing(true);
+
+      const applyStart = () => {
+        try {
+          if (startAt > 0 && Number.isFinite(video.duration) && startAt < video.duration) video.currentTime = startAt;
+        } catch {
+          // Seeking before the media is seekable is harmless; playback simply starts at zero.
+        }
+        if (autoplay) {
+          void video.play().catch((err: unknown) => {
+            if (switchingRef.current) return;
+            setLoading(false);
+            setPlaying(false);
+            setError(err instanceof Error && err.name === "NotAllowedError" ? "Tap play to start watching." : "Video could not start. Switch back to audio and try again.");
+          });
+        }
+      };
+
+      if (video.canPlayType("application/vnd.apple.mpegurl")) {
+        video.src = data.hls.url;
+        video.load();
+        video.onloadedmetadata = () => {
+          video.onloadedmetadata = null;
+          applyStart();
+        };
+        return true;
+      }
+
+      try {
+        const mod = await import("hls.js");
+        const HlsCtor = mod.default;
+        if (!HlsCtor.isSupported()) {
+          setVideoShowing(false);
+          return false;
+        }
+        const hls = new HlsCtor({ enableWorker: true, backBufferLength: 30 });
+        hlsRef.current = hls;
+        hls.on(HlsCtor.Events.MANIFEST_PARSED, () => applyStart());
+        hls.on(HlsCtor.Events.ERROR, (_event, details) => {
+          if (!details.fatal || hlsRef.current !== hls) return;
+          if (details.type === HlsCtor.ErrorTypes.MEDIA_ERROR) {
+            hls.recoverMediaError();
+            return;
+          }
+          destroyHls();
+          setVideoShowing(false);
+          setLoading(false);
+          setError("Video is unavailable for this track right now. Audio still works.");
+        });
+        hls.loadSource(data.hls.url);
+        hls.attachMedia(video);
+        return true;
+      } catch {
+        setVideoShowing(false);
+        return false;
+      }
+    },
+    [destroyHls],
+  );
+
+  const loadTrack = useCallback(
+    async (track: Track, autoplay: boolean, startAt = 0) => {
+      const token = ++loadTokenRef.current;
+      const audio = audioRef.current;
+      const video = videoRef.current;
+      switchingRef.current = true;
+      setLoading(true);
+      setError(null);
+      setPlaying(false);
+      setTime(startAt);
+      setDuration(0);
+      destroyHls();
+      audio?.pause();
+      if (audio) {
+        audio.removeAttribute("src");
+        audio.load();
+      }
+      video?.pause();
+      if (video) {
+        video.removeAttribute("src");
+        video.load();
+      }
+      setVideoShowing(false);
+      setMeta(null);
+      stateRef.current.meta = null;
+      setCurrent(track);
+      addRecent(track);
+
+      try {
+        const res = await fetch(`/api/player?v=${encodeURIComponent(track.id)}`);
+        const data = (await res.json()) as PlayerResponse & { error?: string };
+        if (token !== loadTokenRef.current) return;
+        if (!res.ok || !data.audio) throw new Error(data.error ?? "This track could not be loaded.");
+        setMeta(data);
+        setDuration(data.duration);
+        if (stateRef.current.mode === "video" && data.hls) {
+          const started = await startVideo(data, startAt, autoplay);
+          if (token !== loadTokenRef.current) return;
+          if (!started) startAudio(data, startAt, autoplay);
+        } else {
+          startAudio(data, startAt, autoplay);
+        }
+      } catch (err) {
+        if (token !== loadTokenRef.current) return;
+        switchingRef.current = false;
+        setLoading(false);
+        setPlaying(false);
+        setError(err instanceof Error ? err.message : "This track could not be loaded.");
+      }
+    },
+    [addRecent, destroyHls, startAudio, startVideo],
+  );
+
+  // MARK: navigation actions
+
+  const pickNextIndex = useCallback((step: 1 | -1): number => {
+    const { queue: q, current: c, shuffle: sh } = stateRef.current;
+    if (q.length === 0) return -1;
+    const index = c ? q.findIndex((t) => t.id === c.id) : -1;
+    if (sh && q.length > 1) {
+      let candidate = index;
+      while (candidate === index) candidate = Math.floor(Math.random() * q.length);
+      return candidate;
+    }
+    if (index < 0) return 0;
+    return (index + step + q.length) % q.length;
+  }, []);
+
+  const next = useCallback(() => {
+    const idx = pickNextIndex(1);
+    const q = stateRef.current.queue;
+    if (idx < 0) return;
+    void loadTrack(q[idx], true);
+  }, [loadTrack, pickNextIndex]);
+
+  const nextRef = useRef(next);
+  nextRef.current = next;
+
+  const prev = useCallback(() => {
+    const { queue: q, current: c, time: t, mode: m } = stateRef.current;
+    const active = m === "audio" ? audioRef.current : videoRef.current;
+    if (t > 4 && active) {
+      active.currentTime = 0;
+      return;
+    }
+    const index = c ? q.findIndex((x) => x.id === c.id) : -1;
+    if (index < 0 || q.length === 0) return;
+    if (active) active.currentTime = 0;
+    const idx = (index - 1 + q.length) % q.length;
+    void loadTrack(q[idx], true);
+  }, [loadTrack]);
+
+  const playQueue = useCallback(
+    (tracks: Track[], startIndex = 0) => {
+      if (tracks.length === 0) return;
+      const index = Math.max(0, Math.min(startIndex, tracks.length - 1));
+      setQueue(tracks);
+      stateRef.current.queue = tracks;
+      void loadTrack(tracks[index], true);
+    },
+    [loadTrack],
+  );
+
+  const toggle = useCallback(() => {
+    const active = sourceRef.current === "video" ? videoRef.current : audioRef.current;
+    if (!active) return;
+    if (stateRef.current.current && !stateRef.current.meta) return; // still resolving
+    if (stateRef.current.playing) {
+      active.pause();
+    } else {
+      if (stateRef.current.error) {
+        const track = stateRef.current.current;
+        if (track) void loadTrack(track, true);
+        return;
+      }
+      void active.play().catch(() => {
+        setError("Playback could not start. Tap retry.");
+      });
+    }
+  }, [loadTrack]);
+
+  const seek = useCallback((seconds: number) => {
+    const { duration: dur, mode: m } = stateRef.current;
+    const active = m === "video" && videoRef.current ? videoRef.current : audioRef.current;
+    if (!active) return;
+    const limit = dur > 0 ? dur : active.duration;
+    if (!Number.isFinite(limit) || limit <= 0) return;
+    const target = Math.max(0, Math.min(seconds, limit - 0.25));
+    try {
+      active.currentTime = target;
+      setTime(target);
+    } catch {
+      // Element not seekable yet.
+    }
+  }, []);
+
+  const setMode = useCallback(
+    (nextMode: Mode) => {
+      setModeState(nextMode);
+      writeList(MODE_KEY, nextMode);
+      const data = stateRef.current.meta;
+      const activeMode = sourceRef.current;
+      const audio = audioRef.current;
+      const video = videoRef.current;
+      if (!data || !stateRef.current.current) {
+        stateRef.current.mode = nextMode;
+        return;
+      }
+      if (nextMode === activeMode) {
+        stateRef.current.mode = nextMode;
+        return;
+      }
+      const wasPlaying = stateRef.current.playing || stateRef.current.loading;
+      const at = activeMode === "video" ? (video?.currentTime ?? 0) : (audio?.currentTime ?? 0);
+      stateRef.current.mode = nextMode;
+      if (nextMode === "video") {
+        if (!data.hls) {
+          // No HLS variant for this video: stay in audio-only playback.
+          setError("This one has no video stream. Playing audio only.");
+          sourceRef.current = "audio";
+          return;
+        }
+        switchingRef.current = true;
+        audio?.pause();
+        setError(null);
+        setPlaying(false);
+        setDuration(data.duration);
+        setTime(at);
+        setLoading(true);
+        void startVideo(data, at, wasPlaying).then((started) => {
+          if (!started) {
+            setLoading(false);
+            startAudio(data, at, wasPlaying);
+          }
+        });
+      } else {
+        switchingRef.current = true;
+        setError(null);
+        setPlaying(false);
+        setDuration(data.duration);
+        setTime(at);
+        setLoading(true);
+        startAudio(data, at, wasPlaying);
+      }
+    },
+    [startAudio, startVideo],
+  );
+
+  const retry = useCallback(() => {
+    const track = stateRef.current.current;
+    if (track) void loadTrack(track, true, 0);
+  }, [loadTrack]);
+
+  const toggleLike = useCallback((track: Track) => {
+    setLiked((prev) => (prev.some((t) => t.id === track.id) ? prev.filter((t) => t.id !== track.id) : [track, ...prev]));
+  }, []);
+
+  // MARK: media element wiring
+
+  useEffect(() => {
+    const audio = new Audio();
+    audio.preload = "auto";
+    audioRef.current = audio;
+
+    const storedMode = (() => {
+      try {
+        return window.localStorage.getItem(MODE_KEY);
+      } catch {
+        return null;
+      }
+    })();
+    if (storedMode === "video" || storedMode === "audio") {
+      setModeState(storedMode);
+      stateRef.current.mode = storedMode;
+    }
+
+    const audioActive = () => sourceRef.current === "audio" && loadTokenRef.current > 0;
+
+    const onLoadedMetadata = () => {
+      if (!audioActive()) return;
+      const at = resumeAtRef.current;
+      if (at > 0 && Number.isFinite(audio.duration) && at < audio.duration) {
+        try {
+          audio.currentTime = at;
+        } catch {
+          // ignore
+        }
+      }
+      const known = stateRef.current.meta?.duration ?? 0;
+      if (Number.isFinite(audio.duration) && audio.duration > 0) setDuration(known > 0 && known - audio.duration > 0.5 ? known : audio.duration);
+    };
+    const onPlaying = () => {
+      if (loadTokenRef.current === 0) return;
+      if (sourceRef.current === "audio") {
+        switchingRef.current = false;
+        resumeAtRef.current = 0;
+        setLoading(false);
+        setPlaying(true);
+        setError(null);
+      }
+    };
+    const onPause = () => {
+      if (sourceRef.current !== "audio" || switchingRef.current) return;
+      setPlaying(false);
+    };
+    const onTimeUpdate = () => {
+      if (sourceRef.current !== "audio" || switchingRef.current) return;
+      setTime(audio.currentTime);
+    };
+    const onEnded = () => {
+      if (sourceRef.current !== "audio") return;
+      handleEnded();
+    };
+    const onError = () => {
+      if (sourceRef.current !== "audio" || switchingRef.current || loadTokenRef.current === 0) return;
+      setLoading(false);
+      setPlaying(false);
+      setError("Audio playback failed. Tap retry.");
+    };
+    audio.addEventListener("loadedmetadata", onLoadedMetadata);
+    audio.addEventListener("playing", onPlaying);
+    audio.addEventListener("pause", onPause);
+    audio.addEventListener("timeupdate", onTimeUpdate);
+    audio.addEventListener("ended", onEnded);
+    audio.addEventListener("error", onError);
+
+    setLiked(readList(LIKED_KEY));
+    setRecent(readList(RECENT_KEY));
+
+    return () => {
+      audio.pause();
+      audio.removeEventListener("loadedmetadata", onLoadedMetadata);
+      audio.removeEventListener("playing", onPlaying);
+      audio.removeEventListener("pause", onPause);
+      audio.removeEventListener("timeupdate", onTimeUpdate);
+      audio.removeEventListener("ended", onEnded);
+      audio.removeEventListener("error", onError);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Video element listeners attach once it is mounted.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    const videoActive = () => sourceRef.current === "video";
+
+    const onPlaying = () => {
+      if (!videoActive() || loadTokenRef.current === 0) return;
+      switchingRef.current = false;
+      resumeAtRef.current = 0;
+      setLoading(false);
+      setPlaying(true);
+      setError(null);
+    };
+    const onPause = () => {
+      if (!videoActive() || switchingRef.current) return;
+      setPlaying(false);
+    };
+    const onTimeUpdate = () => {
+      if (!videoActive() || switchingRef.current) return;
+      setTime(video.currentTime);
+    };
+    const onEnded = () => {
+      if (!videoActive()) return;
+      handleEnded();
+    };
+    const onError = () => {
+      if (!videoActive() || switchingRef.current || loadTokenRef.current === 0) return;
+      setLoading(false);
+      setPlaying(false);
+      setError("Video playback failed. Switch back to audio or tap retry.");
+    };
+    video.addEventListener("playing", onPlaying);
+    video.addEventListener("pause", onPause);
+    video.addEventListener("timeupdate", onTimeUpdate);
+    video.addEventListener("ended", onEnded);
+    video.addEventListener("error", onError);
+    return () => {
+      video.removeEventListener("playing", onPlaying);
+      video.removeEventListener("pause", onPause);
+      video.removeEventListener("timeupdate", onTimeUpdate);
+      video.removeEventListener("ended", onEnded);
+      video.removeEventListener("error", onError);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // handleEnded is read through a ref so the media listeners always see the latest queue/repeat state.
+  const endedRef = useRef<() => void>(() => {});
+  function handleEnded(): void {
+    endedRef.current();
+  }
+  endedRef.current = () => {
+    const { queue: q, current: c, repeat: rep, shuffle: sh } = stateRef.current;
+    const active = sourceRef.current === "video" ? videoRef.current : audioRef.current;
+    if (rep && active) {
+      active.currentTime = 0;
+      void active.play().catch(() => setError("Playback could not restart. Tap retry."));
+      return;
+    }
+    if (q.length <= 1) {
+      setPlaying(false);
+      return;
+    }
+    const index = c ? q.findIndex((t) => t.id === c.id) : -1;
+    if (!sh && index === q.length - 1) {
+      setPlaying(false);
+      return;
+    }
+    nextRef.current();
+  };
+
+  // Persist library state.
+  useEffect(() => writeList(LIKED_KEY, liked), [liked]);
+  useEffect(() => writeList(RECENT_KEY, recent), [recent]);
+
+  // Lock-screen / OS media controls.
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !("mediaSession" in navigator) || !meta) return;
+    const session = navigator.mediaSession;
+    session.metadata = new MediaMetadata({
+      title: meta.title,
+      artist: meta.author,
+      album: mode === "video" ? "YouTube Ultra, video" : "YouTube Ultra, audio only",
+      artwork: [{ src: meta.thumbnail, sizes: "512x512", type: "image/jpeg" }],
+    });
+    const handlers: Array<[MediaSessionAction, MediaSessionActionHandler | null]> = [
+      ["play", () => toggle()],
+      ["pause", () => toggle()],
+      ["stop", () => toggle()],
+      ["previoustrack", () => prev()],
+      ["nexttrack", () => next()],
+      ["seekto", (details) => { if (typeof details.seekTime === "number") seek(details.seekTime); }],
+      ["seekbackward", () => seek(stateRef.current.time - 10)],
+      ["seekforward", () => seek(stateRef.current.time + 10)],
+    ];
+    for (const [action, handler] of handlers) {
+      try {
+        session.setActionHandler(action, handler);
+      } catch {
+        // Action not supported on this browser.
+      }
+    }
+    return () => {
+      for (const [action] of handlers) {
+        try {
+          session.setActionHandler(action, null);
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [meta, mode, toggle, prev, next, seek]);
+
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+    navigator.mediaSession.playbackState = playing ? "playing" : "paused";
+    const dur = duration;
+    if (dur > 0 && Number.isFinite(dur) && !(meta?.isLive ?? false)) {
+      try {
+        navigator.mediaSession.setPositionState({ duration: dur, playbackRate: 1, position: Math.max(0, Math.min(time, dur)) });
+      } catch {
+        // ignore
+      }
+    }
+  }, [playing, time, duration, meta]);
+
+  const actions = useMemo<PlayerActions>(
+    () => ({
+      playQueue,
+      toggle,
+      next,
+      prev,
+      seek,
+      setMode,
+      setExpanded,
+      toggleShuffle: () => setShuffle((v) => !v),
+      toggleRepeat: () => setRepeat((v) => !v),
+      toggleLike,
+      retry,
+    }),
+    [playQueue, toggle, next, prev, seek, setMode, toggleLike, retry],
+  );
+
+  const value = useMemo<PlayerContextValue>(
+    () => ({
+      current,
+      meta,
+      queue,
+      mode,
+      playing,
+      loading,
+      error,
+      time,
+      duration: duration > 0 ? duration : (meta?.duration ?? 0),
+      expanded,
+      shuffle,
+      repeat,
+      liked,
+      recent,
+      videoShowing: videoShowing && mode === "video",
+      hlsAvailable: Boolean(meta?.hls),
+      videoRef,
+      actions,
+    }),
+    [current, meta, queue, mode, playing, loading, error, time, duration, expanded, shuffle, repeat, liked, recent, videoShowing, actions],
+  );
+
+  return <PlayerContext.Provider value={value}>{children}</PlayerContext.Provider>;
+}
+
+export function usePlayer(): PlayerContextValue {
+  const ctx = useContext(PlayerContext);
+  if (!ctx) throw new Error("usePlayer must be used inside PlayerProvider");
+  return ctx;
+}

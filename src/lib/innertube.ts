@@ -1,0 +1,318 @@
+import type { Track } from "./types";
+
+// Public YouTube web client key (same one shipped in the original app's RemoteConfigDefaults.plist).
+const API_KEY = "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc";
+
+interface ClientDef {
+  name: string;
+  id: string;
+  version: string;
+  ua: string;
+  context: Record<string, unknown>;
+}
+
+const ANDROID_VR: ClientDef = {
+  name: "ANDROID_VR",
+  id: "28",
+  version: "1.60.19",
+  ua: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12; en_US; Quest 3 Build/SQ3A.220605.009.A1) gzip",
+  context: {
+    client: {
+      clientName: "ANDROID_VR",
+      clientVersion: "1.60.19",
+      androidSdkVersion: 32,
+      osName: "Android",
+      osVersion: "12",
+      deviceMake: "Oculus",
+      deviceModel: "Quest 3",
+      hl: "en",
+      gl: "US",
+    },
+  },
+};
+
+const IOS_PRODUCER: ClientDef = {
+  name: "IOS_PRODUCER",
+  id: "92",
+  version: "0.147.945",
+  ua: "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+  context: {
+    client: {
+      clientName: "IOS_PRODUCER",
+      clientVersion: "0.147.945",
+      deviceMake: "Apple",
+      deviceModel: "iPhone16,2",
+      osName: "iPhone",
+      osVersion: "18.3.2.22D82",
+      hl: "en",
+      gl: "US",
+    },
+  },
+};
+
+const IOS_APP: ClientDef = {
+  name: "IOS",
+  id: "5",
+  version: "20.10.4",
+  ua: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+  context: {
+    client: {
+      clientName: "IOS",
+      clientVersion: "20.10.4",
+      deviceMake: "Apple",
+      deviceModel: "iPhone16,2",
+      osName: "iPhone",
+      osVersion: "18.3.2.22D82",
+      hl: "en",
+      gl: "US",
+    },
+  },
+};
+
+export const PLAYER_USER_AGENT = IOS_PRODUCER.ua;
+
+async function innertube(
+  endpoint: "player" | "search" | "browse",
+  body: unknown,
+  client: ClientDef,
+  revalidate?: number,
+): Promise<Record<string, unknown>> {
+  const res = await fetch(
+    `https://youtubei.googleapis.com/youtubei/v1/${endpoint}?key=${API_KEY}&prettyPrint=false`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": client.ua,
+        "X-YouTube-Client-Name": client.id,
+        "X-YouTube-Client-Version": client.version,
+        Origin: "https://www.youtube.com",
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(12000),
+      ...(revalidate !== undefined ? { next: { revalidate } } : { cache: "no-store" as const }),
+    },
+  );
+  if (!res.ok) throw new Error(`InnerTube ${endpoint} returned HTTP ${res.status}`);
+  return (await res.json()) as Record<string, unknown>;
+}
+
+// MARK: feed parsing
+
+type Json = unknown;
+
+function isRecord(value: Json): value is Record<string, Json> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function simpleOrRuns(node: Json): string {
+  if (typeof node === "string") return node;
+  if (!isRecord(node)) return "";
+  if (typeof node.simpleText === "string") return node.simpleText;
+  if (Array.isArray(node.runs)) {
+    return node.runs
+      .map((run) => (isRecord(run) && typeof run.text === "string" ? run.text : ""))
+      .join("");
+  }
+  return "";
+}
+
+function childText(parent: Record<string, Json>, key: string): string {
+  return simpleOrRuns(parent[key]);
+}
+
+function largestThumbnail(parent: Record<string, Json>): string {
+  const thumbs = isRecord(parent.thumbnail) ? parent.thumbnail.thumbnails : undefined;
+  if (!Array.isArray(thumbs)) return "";
+  let best = "";
+  let bestWidth = -1;
+  for (const thumb of thumbs) {
+    if (!isRecord(thumb) || typeof thumb.url !== "string") continue;
+    const width = typeof thumb.width === "number" ? thumb.width : 0;
+    if (width >= bestWidth) {
+      best = thumb.url;
+      bestWidth = width;
+    }
+  }
+  return best;
+}
+
+function durationLabel(renderer: Record<string, Json>): string {
+  if (!("lengthText" in renderer)) return "";
+  return simpleOrRuns(renderer.lengthText);
+}
+
+function rendererToTrack(renderer: Record<string, Json>): Track | null {
+  const id = childText(renderer, "videoId");
+  if (!id) return null;
+  const title = childText(renderer, "title");
+  const author =
+    childText(renderer, "longBylineText") ||
+    childText(renderer, "ownerText") ||
+    childText(renderer, "shortBylineText");
+  const thumb = largestThumbnail(renderer) || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+  return { id, title, author, thumbnail: thumb, durationText: durationLabel(renderer) };
+}
+
+export function parseFeed(root: Json, limit = 40): Track[] {
+  const items: Track[] = [];
+  const seen = new Set<string>();
+  const visit = (node: Json): void => {
+    if (items.length >= limit) return;
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        visit(child);
+        if (items.length >= limit) return;
+      }
+      return;
+    }
+    if (!isRecord(node)) return;
+    for (const [key, value] of Object.entries(node)) {
+      if ((key === "compactVideoRenderer" || key === "videoRenderer") && isRecord(value)) {
+        const track = rendererToTrack(value);
+        if (track && !seen.has(track.id)) {
+          seen.add(track.id);
+          items.push(track);
+        }
+      }
+      visit(value);
+      if (items.length >= limit) return;
+    }
+  };
+  visit(root);
+  return items;
+}
+
+const HOME_TTL = 1800;
+const SEARCH_TTL = 900;
+
+export async function getHomeFeed(): Promise<Track[]> {
+  const data = await innertube("browse", { context: ANDROID_VR.context, browseId: "FEwhat_to_watch" }, ANDROID_VR, HOME_TTL);
+  return parseFeed(data, 24);
+}
+
+export async function searchVideos(query: string, limit = 28): Promise<Track[]> {
+  const data = await innertube("search", { context: ANDROID_VR.context, query }, ANDROID_VR, SEARCH_TTL);
+  return parseFeed(data, limit);
+}
+
+// MARK: player resolution
+
+export interface ResolvedPlayer {
+  id: string;
+  title: string;
+  author: string;
+  thumbnail: string;
+  duration: number;
+  isLive: boolean;
+  audioUrl: string | null;
+  hlsUrl: string | null;
+  errorReason: string | null;
+}
+
+interface Format {
+  url?: string;
+  mimeType?: string;
+  bitrate?: number;
+  height?: number;
+  contentLength?: string;
+  approxDurationMs?: string;
+}
+
+function num(value: Json, fallback: number): number {
+  if (typeof value === "number") return value;
+  if (typeof value === "string") {
+    const parsed = Number.parseFloat(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return fallback;
+}
+
+function str(value: Json): string {
+  return typeof value === "string" ? value : "";
+}
+
+/** Highest-bitrate AAC (mp4a) audio-only track; browsers play it natively in an <audio> element. */
+function pickAudio(formats: Format[]): Format | null {
+  let best: Format | null = null;
+  let bestBitrate = -1;
+  for (const f of formats) {
+    if (!f.url) continue;
+    const mime = f.mimeType ?? "";
+    if (!mime.startsWith("audio/mp4") || !mime.includes("mp4a")) continue;
+    const bitrate = num(f.bitrate, 0);
+    if (!best || bitrate > bestBitrate) {
+      best = f;
+      bestBitrate = bitrate;
+    }
+  }
+  return best;
+}
+
+function pickProgressive(formats: Format[]): Format | null {
+  return (
+    formats.find((f) => f.url && (f.mimeType ?? "").startsWith("video/mp4") && (f as { itag?: number }).itag === 18) ??
+    formats.find((f) => f.url && (f.mimeType ?? "").startsWith("video/mp4")) ??
+    null
+  );
+}
+
+interface ClientAttempt {
+  client: ClientDef;
+  /** Video mode needs HLS; audio mode can also fall back to a muxed progressive file. */
+  allowProgressive: boolean;
+}
+
+const ATTEMPTS: ClientAttempt[] = [
+  { client: IOS_PRODUCER, allowProgressive: false },
+  { client: IOS_APP, allowProgressive: false },
+  { client: ANDROID_VR, allowProgressive: true },
+];
+
+export async function resolvePlayer(videoId: string): Promise<ResolvedPlayer> {
+  let lastError: string | null = null;
+  for (const { client, allowProgressive } of ATTEMPTS) {
+    try {
+      const data = await innertube(
+        "player",
+        { context: client.context, videoId, contentCheckOk: true, racyCheckOk: true },
+        client,
+      );
+      const status = isRecord(data.playabilityStatus) ? data.playabilityStatus : {};
+      const statusText = str(status.status);
+      const details = isRecord(data.videoDetails) ? data.videoDetails : {};
+      const streaming = isRecord(data.streamingData) ? data.streamingData : {};
+      const adaptive = Array.isArray(streaming.adaptiveFormats) ? (streaming.adaptiveFormats as Format[]) : [];
+      const progressive = Array.isArray(streaming.formats) ? (streaming.formats as Format[]) : [];
+      const hlsUrl = str(streaming.hlsManifestUrl) || null;
+      const audio = pickAudio(adaptive);
+      let audioUrl = audio?.url ?? null;
+      let duration = num(details.lengthSeconds, 0);
+      if (!audioUrl && allowProgressive) {
+        const muxed = pickProgressive(progressive);
+        if (muxed?.url) {
+          audioUrl = muxed.url;
+          if (duration <= 0) duration = num(muxed.approxDurationMs, 0) / 1000;
+        }
+      }
+      if (statusText === "OK" && audioUrl) {
+        const id = str(details.videoId) || videoId;
+        return {
+          id,
+          title: str(details.title),
+          author: str(details.author),
+          thumbnail: largestThumbnail(details) || `https://i.ytimg.com/vi/${id}/maxresdefault.jpg`,
+          duration: duration > 0 ? duration : num(audio?.approxDurationMs, 0) / 1000,
+          isLive: details.isLiveContent === true,
+          audioUrl,
+          hlsUrl,
+          errorReason: null,
+        };
+      }
+      lastError = statusText === "OK" ? "No playable audio stream was returned." : str(status.reason) || statusText || "Video unavailable.";
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : "Player request failed.";
+    }
+  }
+  throw new Error(lastError ?? "Video unavailable.");
+}
