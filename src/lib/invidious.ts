@@ -88,17 +88,35 @@ async function discoverInstances(): Promise<string[]> {
   }
 }
 
+/**
+ * Fetch one API URL from an instance. Direct first; if the instance's front door
+ * refuses this server's address (the proven instance 403s Vercel IPs at Cloudflare
+ * while answering other networks), retry through the allorigins raw relay, whose
+ * egress the instance does answer. Only the small JSON goes via the relay — stream
+ * bytes are fetched by /api/stream straight from googlevideo, never proxied.
+ */
+async function fetchInstanceJson(url: string, timeoutMs: number): Promise<unknown> {
+  const headers = { "User-Agent": INVIDIOUS_USER_AGENT, Accept: "application/json", "Accept-Language": "en-US,en;q=0.9" };
+  const routes = [url, `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`];
+  let lastError: Error | null = null;
+  for (const route of routes) {
+    try {
+      const res = await fetch(route, { headers, signal: AbortSignal.timeout(timeoutMs), cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return (await res.json()) as unknown;
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error("request failed");
+    }
+  }
+  throw lastError ?? new Error("request failed");
+}
+
 async function fetchVideo(instance: string, videoId: string, timeoutMs: number): Promise<InvidiousVideo> {
-  const res = await fetch(
+  const data = await fetchInstanceJson(
     `${instance}/api/v1/videos/${videoId}?fields=title,author,lengthSeconds,liveNow,hlsUrl,adaptiveFormats`,
-    {
-      headers: { "User-Agent": INVIDIOUS_USER_AGENT, Accept: "application/json" },
-      signal: AbortSignal.timeout(timeoutMs),
-      cache: "no-store",
-    },
+    timeoutMs,
   );
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return (await res.json()) as InvidiousVideo;
+  return data as InvidiousVideo;
 }
 
 /** Best audio/mp4 (AAC) format; webm/Opus is skipped even at higher bitrate — iPhone Safari cannot play it. */
