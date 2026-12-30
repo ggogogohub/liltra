@@ -259,14 +259,24 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   // Retries for a track that failed to resolve while the page was hidden (transient relay failures
   // must not stall a background queue until the listener opens the app again).
   const bgRetryRef = useRef<{ trackId: string; attempts: number; timer: number | null }>({ trackId: "", attempts: 0, timer: null });
-  // True while loadTrack's client/server race is still unresolved. While it is, an early-started
-  // embed (see the race deadline in loadTrack) may fail WITHOUT that failure becoming the track's
-  // visible error — a real audio route can still win, and only a total failure surfaces it.
+  // True while loadTrack's client/server race is still unresolved. While it is, the embed
+  // (started first, in the tap) may fail WITHOUT that failure becoming the track's visible
+  // error — a real audio route can still win, and only a total failure surfaces it.
   const racePendingRef = useRef(false);
   const embedEarlyErrorRef = useRef<string | null>(null);
   // The track id the embed was last started for (this load), so loadTrack never starts it twice
-  // and knows to retire it when a real audio route wins after the deadline fired.
+  // and knows to retire it when a real audio route wins the race it started under.
   const embedStartedRef = useRef<string | null>(null);
+  // A seamless embed -> audio handover in flight: the embed position captured at the moment the
+  // winning stream started loading, plus the clock time of that moment. The audio element's
+  // "playing" handler lands the stream at pos + elapsed (where the embed has reached by then)
+  // and only then retires the embed — no restart at 0, no silent gap.
+  const handoverPosRef = useRef<{ trackId: string; pos: number; at: number } | null>(null);
+  // True once the embed has actually been heard (its player reported "playing") for the
+  // current load. The handover landing may only credit the embed's elapsed time when this
+  // is set — an embed that never became audible has not played any of the track, and
+  // seeking the stream forward by the load time would skip seconds nobody heard.
+  const embedAudibleRef = useRef(false);
   // The track currently playing from a client-side (phone-resolved) Invidious URL, and how many
   // times its stream has already been re-resolved after an error. Null for server-chain tracks.
   const clientTrackRef = useRef<{ trackId: string; retries: number; recovering?: boolean } | null>(null);
@@ -314,6 +324,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     stopRelayRetry();
     embedPendingRef.current = null;
     embedStartedRef.current = null;
+    embedAudibleRef.current = false;
     const player = ytPlayerRef.current;
     if (ytReadyRef.current) {
       try {
@@ -395,6 +406,19 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             return;
           }
           if (switchingRef.current) return;
+          // Seamless-handover safety net: the embed is still audible (it is only retired
+          // when this element fires "playing"), so any start failure here falls back to
+          // it silently instead of surfacing an error over playing music.
+          if (stateRef.current.embedActive && ytPlayerRef.current) {
+            try {
+              ytPlayerRef.current.playVideo();
+            } catch {
+              // Embed not ready; the error below still tells the listener what to do.
+            }
+            setLoading(false);
+            setPlaying(true);
+            return;
+          }
           setLoading(false);
           setPlaying(false);
           setError("Playback could not start. Try again.");
@@ -526,14 +550,17 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             },
             onStateChange: (event) => {
               if (event.data === 1) {
+                embedAudibleRef.current = true;
                 switchingRef.current = false;
                 setLoading(false);
                 setPlaying(true);
                 setError(null);
                 // The embed is audible, so the relay gets an immediate fresh chance to take over:
                 // every second on the embed is a second that dies when the screen locks.
+                // While the tap's own race is still running it IS that chance — do not spawn
+                // a competing /api/player fetch alongside it.
                 const embedTrack = stateRef.current.current;
-                if (embedTrack && handoverRef.current) void handoverRef.current(loadTokenRef.current, embedTrack);
+                if (embedTrack && handoverRef.current && !racePendingRef.current) void handoverRef.current(loadTokenRef.current, embedTrack);
                 if (embedGiveUpRef.current !== null) {
                   window.clearTimeout(embedGiveUpRef.current);
                   embedGiveUpRef.current = null;
@@ -561,7 +588,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                   ? "The owner of this video does not allow playback outside YouTube. Try another track."
                   : "YouTube could not play this video here. Try another track.";
               if (racePendingRef.current) {
-                // The embed was only started early, as a deadline fallback, while the real
+                // The embed was started first, in the tap, while the real
                 // audio routes are still racing. Its failure is NOT the track's verdict yet:
                 // record it and keep the loading state — loadTrack surfaces it only if every
                 // audio route fails too, and a route that wins later clears it by playing.
@@ -578,6 +605,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       })
       .catch((err: unknown) => {
         if (stateRef.current.embedActive) {
+          if (racePendingRef.current) {
+            // The embed was started first, in parallel with the audio race; its load
+            // failure is not the track's verdict while a real audio route may still
+            // win — record it like an early embed error (see the player's onError).
+            embedEarlyErrorRef.current = err instanceof Error ? err.message : "YouTube player could not load.";
+            return;
+          }
           switchingRef.current = false;
           setLoading(false);
           setError(err instanceof Error ? err.message : "YouTube player could not load.");
@@ -599,6 +633,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setDuration(0);
       setEmbedActive(true);
       embedStartedRef.current = trackId;
+      embedAudibleRef.current = false;
       const startSeconds = Math.max(0, startAt);
       const player = ytPlayerRef.current;
       if (player && ytReadyRef.current) {
@@ -671,11 +706,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setMeta(data);
       setDuration(data.duration);
       void fetchLyrics(token, data.title, data.author, data.duration);
-      try {
-        player?.pauseVideo();
-      } catch {
-        // Embed still loading; the relay element takes over audibly and retires it on "playing".
-      }
+      // SEAMLESS HANDOVER: the embed is NOT paused first — pausing it here was the audible
+      // hole (and the position restart) in the old handover. The element starts at the
+      // embed's position and the embed keeps sounding until the element fires "playing";
+      // that handler lands the stream where the embed has reached and only then retires it.
+      handoverPosRef.current = { trackId: track.id, pos: at, at: performance.now() };
       if (stateRef.current.mode === "video" && data.hls) {
         const started = await startVideo(data, at, wasPlaying);
         if (token !== loadTokenRef.current) return false;
@@ -684,7 +719,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         startAudio(data, at, wasPlaying);
       }
       // Paused handover: retire the embed now so the controls drive the loaded element, not the iframe.
-      if (!wasPlaying) destroyEmbed();
+      if (!wasPlaying) {
+        handoverPosRef.current = null;
+        destroyEmbed();
+      }
       return true;
     },
     [destroyEmbed, fetchLyrics, startAudio, startVideo],
@@ -712,6 +750,31 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
   handoverRef.current = attemptRelayHandover;
 
+  // The race won while the embed (started first, in the tap) is already the audible source:
+  // move to the persistent audio element seamlessly. The embed's live position is captured,
+  // the stream starts there, and the embed keeps sounding until the element fires "playing" —
+  // that handler corrects the stream to the position the embed has reached by then and only
+  // then retires the embed. No restart at 0, no silent gap, no double start.
+  const beginEmbedHandover = useCallback(
+    (trackId: string, data: PlayerResponse, startAt: number, autoplay: boolean) => {
+      stopRelayRetry(); // The winning stream is in hand; no more relay retries are needed.
+      let pos = startAt;
+      try {
+        const player = ytPlayerRef.current;
+        if (player && ytReadyRef.current) {
+          const embedTime = player.getCurrentTime();
+          if (Number.isFinite(embedTime) && embedTime > pos) pos = embedTime;
+        }
+      } catch {
+        // Embed mid-load; the state clock below is the best position available.
+      }
+      if (stateRef.current.time > pos) pos = stateRef.current.time;
+      handoverPosRef.current = { trackId, pos, at: performance.now() };
+      startAudio(data, pos, autoplay);
+    },
+    [startAudio, stopRelayRetry],
+  );
+
   // Latency: while a track plays, resolve the up-next track(s) on the phone so
   // Next (or the background queue advance) starts from cache with zero network
   // calls. Prefetch shares the resolve cache and in-flight dedupe, so it never
@@ -723,6 +786,23 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     if (idx < 0) return;
     const nextTrack = q[idx + 1];
     if (nextTrack) prefetchClientInvidious(nextTrack.id);
+    if (nextTrack) {
+      // YouTube warm-up: while the embed sits idle (it is not the audible source), cue the
+      // up-next track's video in it. Cueing never autoplays and makes no sound; it means a
+      // later embed-first start for that track is a play() on an already-loaded video
+      // instead of a cold loadVideoById. Skipped whenever the embed is busy or spoken for.
+      window.setTimeout(() => {
+        if (stateRef.current.embedActive || stateRef.current.current?.id !== c.id) return;
+        if (embedStartedRef.current === nextTrack.id) return;
+        const player = ytPlayerRef.current;
+        if (!player || !ytReadyRef.current) return;
+        try {
+          player.cueVideoById({ videoId: nextTrack.id, startSeconds: 0 });
+        } catch {
+          // Warm-up only; a failed cue changes nothing.
+        }
+      }, 2500);
+    }
     const second = q[idx + 2];
     if (second) {
       window.setTimeout(() => {
@@ -865,6 +945,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       switchingRef.current = true;
       racePendingRef.current = false;
       embedEarlyErrorRef.current = null;
+      handoverPosRef.current = null;
       stopRelayRetry();
       bgDroppedRef.current = false;
       setLoading(true);
@@ -894,13 +975,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       ensureContinuationFor(track);
       insertSimilarsFor(track);
 
-      // The relay's direct stream is the ONLY source that keeps playing with the screen locked, so
-      // it always gets the first chance — on phones too. The earlier embed-first order put every
-      // track on the YouTube iframe until the relay answered: iOS suspends that iframe the moment
-      // the screen locks, and the handover restarted the track from the beginning. Instead the
-      // audio element is unlocked inside the tap (a 20 ms silent clip), which is what lets its
-      // play() succeed when the relay answers a moment later. The embed is now only the fallback
-      // for tracks the relay cannot resolve at all.
+      // EMBED FIRST (Sonu's order, 30 Dec): on his phone the perceived path was "seconds of
+      // analysing, then YouTube starts and plays quickly" — the embed was the FASTEST audible
+      // start all along, held back as last resort behind the whole resolve race. So now the
+      // order is: a CACHED audio stream still wins instantly (it is the only source that
+      // survives a screen lock, and starting the embed too would double-start); on a cache
+      // miss the embed starts immediately, inside the tap, while the audio race runs in
+      // parallel — and when the stream lands, playback hands over seamlessly at the embed's
+      // live position (see beginEmbedHandover), so the listener ends up on the lock-safe
+      // source without a restart or a gap. If the stream never lands, the embed simply
+      // keeps playing in the foreground, with the relay retry still chasing a handover.
+      // The audio element is unlocked inside the tap (a 20 ms silent clip), which is what
+      // lets its play() succeed when the stream answers a moment later.
       const touch = isTouchDevice();
       const hidden = document.visibilityState === "hidden";
       if (touch && audio) unlockAudio(audio);
@@ -951,30 +1037,24 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         // These used to run strictly in sequence, so a slow instance burned its
         // whole timeout before the server even started — the "ages to play,
         // and flaky" Sonu reported. Either route failing alone changes nothing:
-        // only when BOTH have failed does the embed fallback below engage.
+        // only when BOTH have failed does the embed (already playing, see below)
+        // become the track's source for good.
         const ctl = new AbortController();
         const serverPromise = fetchPlayerData(track.id, ctl.signal);
         const clientPromise = resolveClientInvidious(track.id).catch(() => null);
-        // EMBED DEADLINE: the race used to hold the embed back until BOTH routes had
-        // settled — and the server chain can take 30s+ to fail (measured live: 32s for
-        // a gated track), so the listener stared at a spinner for the whole chain and
-        // the embed, when it finally started, was too far from the tap for the browser
-        // to let it autoplay (the Cruel Summer 28s-spinner-then-0:00 case). Now: if no
-        // audio route has answered within 5s, the embed starts IN PARALLEL and the
-        // race keeps running; a later audio answer retires the embed via the normal
-        // handover, and an embed failure while the race is pending is recorded, not
-        // shown (see the embed player's onError).
+        // EMBED FIRST: the embed starts NOW, synchronously inside the tap — not at a
+        // deadline. It is the fastest audible start the listener has (YouTube's own
+        // player on their own connection), and the race keeps running in parallel
+        // underneath it. racePending stays true until the race settles, so an embed
+        // failure in this window is recorded, not shown (see the embed player's
+        // onError): embed-first must not resurrect the instant "Couldn't play" that
+        // the deadline wave buried. The relay retry is armed from the start, so a
+        // race that fails entirely still hands over the moment any later retry lands.
         racePendingRef.current = true;
         embedEarlyErrorRef.current = null;
-        let deadlineTimer: number | null = null;
-        if (!hidden) {
-          deadlineTimer = window.setTimeout(() => {
-            deadlineTimer = null;
-            if (token !== loadTokenRef.current) return;
-            if (embedStartedRef.current === track.id) return;
-            startEmbed(track.id, startAt, autoplay);
-            scheduleRelayRetry(token, track, 0);
-          }, 5000);
+        if (!hidden && autoplay) {
+          startEmbed(track.id, startAt, autoplay);
+          scheduleRelayRetry(token, track, 0);
         }
         const outcome = await new Promise<
           | { who: "client"; data: PlayerResponse }
@@ -999,10 +1079,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             if (clientDone) resolveRace({ who: "none", result });
           });
         });
-        if (deadlineTimer !== null) {
-          window.clearTimeout(deadlineTimer);
-          deadlineTimer = null;
-        }
         racePendingRef.current = false;
         if (token !== loadTokenRef.current) {
           ctl.abort();
@@ -1010,8 +1086,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         }
         if (outcome.who === "client") {
           ctl.abort(); // The server chain lost the race; stop paying for it.
-          // The deadline embed may already be running; the real audio route won, retire it.
-          if (embedStartedRef.current === track.id) destroyEmbed();
           const clientData = outcome.data;
           sessionResolveCache.set(track.id, { at: Date.now(), data: clientData, fromClient: true });
           clientTrackRef.current = { trackId: track.id, retries: 0 };
@@ -1023,7 +1097,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           setMeta(clientData);
           setDuration(clientData.duration);
           void fetchLyrics(token, clientData.title, clientData.author, clientData.duration);
-          startAudio(clientData, startAt, autoplay);
+          // The embed started first and is the audible source: hand over seamlessly at
+          // its live position instead of stopping it and restarting the stream at 0.
+          if (embedStartedRef.current === track.id && stateRef.current.embedActive) {
+            beginEmbedHandover(track.id, clientData, startAt, autoplay);
+          } else {
+            startAudio(clientData, startAt, autoplay);
+          }
           prefetchUpNext();
           return;
         }
@@ -1041,8 +1121,6 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
       const data = server?.data ?? null;
       if (server?.ok && data?.audio) {
-        // The deadline embed may already be running; the real audio route won, retire it.
-        if (embedStartedRef.current === track.id) destroyEmbed();
         if (bgRetryRef.current.timer !== null) {
           window.clearTimeout(bgRetryRef.current.timer);
           bgRetryRef.current.timer = null;
@@ -1052,9 +1130,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         setDuration(data.duration);
         void fetchLyrics(token, data.title, data.author, data.duration);
         if (stateRef.current.mode === "video" && data.hls && !hidden) {
+          // The embed may be running (embed-first); the video element retiring it on
+          // "playing" keeps this switch seamless too.
           const started = await startVideo(data, startAt, autoplay);
           if (token !== loadTokenRef.current) return;
           if (!started) startAudio(data, startAt, autoplay);
+        } else if (embedStartedRef.current === track.id && stateRef.current.embedActive) {
+          // The embed started first and is the audible source: hand over seamlessly at
+          // its live position instead of stopping it and restarting the stream at 0.
+          beginEmbedHandover(track.id, data, startAt, autoplay);
         } else {
           startAudio(data, startAt, autoplay);
         }
@@ -1067,7 +1151,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         // background, so any later answer is worth taking (see scheduleRelayRetry).
         void fetchLyrics(token, track.title, track.author, 0);
         if (!hidden && embedStartedRef.current === track.id) {
-          // The deadline already started this embed while the race was running.
+          // Embed-first already started this embed, in the tap, while the race was running.
           if (embedEarlyErrorRef.current) {
             // …and it already failed (e.g. embedding refused for this video). NOW it is
             // the track's verdict — every audio route failed too — so surface it
@@ -1080,8 +1164,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             setError(message);
             return;
           }
-          // Still loading or already playing: it is in charge; the relay retry the
-          // deadline scheduled keeps trying to hand over to a background-safe stream.
+          // Still loading or already playing: it is in charge; the relay retry armed
+          // at the embed-first start keeps trying to hand over to a background-safe stream.
           return;
         }
         if (!hidden) startEmbed(track.id, startAt, autoplay);
@@ -1116,7 +1200,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setPlaying(false);
       setError(data?.error ?? "This track could not be loaded.");
     },
-    [addRecent, destroyEmbed, destroyHls, ensureContinuationFor, fetchLyrics, insertSimilarsFor, scheduleRelayRetry, startAudio, startEmbed, startVideo, stopRelayRetry, prefetchUpNext],
+    [addRecent, beginEmbedHandover, destroyEmbed, destroyHls, ensureContinuationFor, fetchLyrics, insertSimilarsFor, scheduleRelayRetry, startAudio, startEmbed, startVideo, stopRelayRetry, prefetchUpNext],
   );
 
   // MARK: navigation actions
@@ -1389,7 +1473,41 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         setPlaying(true);
         setError(null);
         // The relay is now the audible source; retire the YouTube embed that was opened on the tap.
-        if (stateRef.current.embedActive) destroyEmbed();
+        if (stateRef.current.embedActive) {
+          // Seamless handover landing: land the stream where the embed has actually
+          // reached. The embed's LIVE position is the ground truth; the captured
+          // position + load time is only credited when the embed was truly audible
+          // (a buffering embed has played nothing, and seeking by its load time
+          // would skip seconds the listener never heard). No restart, no skip.
+          const h = handoverPosRef.current;
+          if (h && stateRef.current.current?.id === h.trackId) {
+            let target = h.pos;
+            let live = Number.NaN;
+            try {
+              const player = ytPlayerRef.current;
+              if (player && ytReadyRef.current) live = player.getCurrentTime();
+            } catch {
+              // Embed already gone; the captured position stands.
+            }
+            if (Number.isFinite(live) && live > 0) target = live;
+            else if (embedAudibleRef.current) target = h.pos + (performance.now() - h.at) / 1000;
+            try {
+              if (Number.isFinite(audio.duration) && target > 0 && target < audio.duration && target - audio.currentTime > 0.3) {
+                audio.currentTime = target;
+              }
+            } catch {
+              // Not seekable yet; the captured start position is already close.
+            }
+            (window as unknown as { __liltraLastHandover?: unknown }).__liltraLastHandover = {
+              trackId: h.trackId,
+              from: Math.round(h.pos * 10) / 10,
+              to: Math.round(audio.currentTime * 10) / 10,
+              at: Date.now(),
+            };
+          }
+          handoverPosRef.current = null;
+          destroyEmbed();
+        }
       }
     };
     const onPause = () => {
@@ -1464,8 +1582,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       // Autoplay simply stays on for this session.
     }
 
-    // Phones start the YouTube player inside the tap, so the player is built ahead of time.
-    if (isTouchDevice()) ensureEmbedPlayer();
+    // The embed is the FIRST audible source on an uncached tap, on every device, so the
+    // IFrame API script is loaded and the single reusable player is built at app mount —
+    // never at first tap. The player is then kept alive for the whole session: track
+    // switches reuse it via loadVideoById and leaving a track only stops it (see
+    // destroyEmbed), so no tap ever pays for API load or player construction.
+    ensureEmbedPlayer();
 
     // Unlock the audio element on the very first tap anywhere, so a deferred play() (relay
     // answering after the tap, or a background queue advance) is allowed by iOS from then on.
@@ -1498,7 +1620,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setLoading(false);
       setPlaying(true);
       setError(null);
-      if (stateRef.current.embedActive) destroyEmbed();
+      if (stateRef.current.embedActive) {
+        handoverPosRef.current = null;
+        destroyEmbed();
+      }
     };
     const onPause = () => {
       if (!videoActive() || switchingRef.current) return;
