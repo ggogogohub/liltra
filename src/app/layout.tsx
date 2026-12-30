@@ -70,6 +70,10 @@ export default function RootLayout({ children }: { children: ReactNode }) {
         <script dangerouslySetInnerHTML={{ __html: "document.documentElement.classList.add('js')" }} />
         <link rel="preconnect" href="https://i.ytimg.com" crossOrigin="anonymous" />
         <link rel="dns-prefetch" href="https://i.ytimg.com" />
+        {/* The phone resolves tracks straight from the Invidious instance; warming
+            its connection in the shell takes DNS+TLS off the first tap's path. */}
+        <link rel="preconnect" href="https://yt.chocolatemoo53.com" crossOrigin="anonymous" />
+        <link rel="dns-prefetch" href="https://yt.chocolatemoo53.com" />
       </head>
       <body>
         <PlayerProvider>

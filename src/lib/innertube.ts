@@ -397,21 +397,19 @@ function str(value: Json): string {
   return typeof value === "string" ? value : "";
 }
 
-/** Highest-bitrate AAC (mp4a) audio-only track; browsers play it natively in an <audio> element. */
+/**
+ * Start-fast AAC (mp4a) audio-only track; browsers play it natively in an <audio> element.
+ * Prefers the smallest tier at or above ~100 kbps (in practice the 128k stream): the rare
+ * 256k tier doubles the bytes before first sound for no audible gain on phone speakers.
+ */
 function pickAudio(formats: Format[]): Format | null {
-  let best: Format | null = null;
-  let bestBitrate = -1;
-  for (const f of formats) {
-    if (!f.url) continue;
-    const mime = f.mimeType ?? "";
-    if (!mime.startsWith("audio/mp4") || !mime.includes("mp4a")) continue;
-    const bitrate = num(f.bitrate, 0);
-    if (!best || bitrate > bestBitrate) {
-      best = f;
-      bestBitrate = bitrate;
-    }
-  }
-  return best;
+  const usable = formats
+    .filter((f) => f.url && (f.mimeType ?? "").startsWith("audio/mp4") && (f.mimeType ?? "").includes("mp4a"))
+    .map((f) => ({ f, br: num(f.bitrate, 0) }));
+  if (usable.length === 0) return null;
+  const atOrAbove = usable.filter((x) => x.br >= 100_000).sort((a, b) => a.br - b.br);
+  if (atOrAbove.length > 0) return atOrAbove[0].f;
+  return usable.sort((a, b) => b.br - a.br)[0].f;
 }
 
 function pickProgressive(formats: Format[]): Format | null {
@@ -457,7 +455,21 @@ export async function resolvePlayer(videoId: string): Promise<ResolvedPlayer> {
 }
 
 async function resolvePlayerOnce(videoId: string, failures: string[]): Promise<ResolvedPlayer | null> {
-  for (const { client, allowProgressive } of ATTEMPTS) {
+  // Clients run in parallel batches of four and the first success in a batch wins.
+  // The walk used to be strictly sequential, so a gated track paid the SUM of every
+  // client's failure time (8 clients x 12s timeouts, twice) before giving up; the
+  // same clients are still all tried, in the same order of preference, just not
+  // one-after-another.
+  for (let i = 0; i < ATTEMPTS.length; i += 4) {
+    const batch = ATTEMPTS.slice(i, i + 4);
+    const results = await Promise.all(batch.map((attempt) => tryClient(videoId, attempt, failures)));
+    const found = results.find((r) => r !== null);
+    if (found) return found;
+  }
+  return null;
+}
+
+async function tryClient(videoId: string, { client, allowProgressive }: ClientAttempt, failures: string[]): Promise<ResolvedPlayer | null> {
     try {
       const data = await innertube(
         "player",
@@ -502,6 +514,5 @@ async function resolvePlayerOnce(videoId: string, failures: string[]): Promise<R
     } catch (error) {
       failures.push(`${client.name}: ${error instanceof Error ? error.message : "request failed"}`);
     }
-  }
   return null;
 }

@@ -13,7 +13,7 @@ import {
   type RefObject,
 } from "react";
 
-import { resolveClientInvidious } from "@/lib/client-invidious";
+import { prefetchClientInvidious, resolveClientInvidious, warmClientInvidious } from "@/lib/client-invidious";
 import { cleanAuthor, cleanTitle } from "@/lib/music";
 import type { Lyrics, PlayerResponse, Track } from "@/lib/types";
 
@@ -109,6 +109,38 @@ function unlockAudio(audio: HTMLAudioElement): void {
   } catch {
     // ignore
   }
+}
+
+interface PlayerFetchResult {
+  ok: boolean;
+  status: number | null;
+  data: (PlayerResponse & { error?: string }) | null;
+}
+
+async function fetchPlayerData(videoId: string, signal?: AbortSignal): Promise<PlayerFetchResult> {
+  try {
+    const res = await fetch(`/api/player?v=${encodeURIComponent(videoId)}`, signal ? { signal } : undefined);
+    const data = (await res.json().catch(() => null)) as (PlayerResponse & { error?: string }) | null;
+    return { ok: res.ok, status: res.status, data };
+  } catch {
+    return { ok: false, status: null, data: null };
+  }
+}
+
+// Session resolve cache: a track resolved once this session replays with zero
+// network calls. Server-chain entries stay safe because /api/stream re-resolves
+// a dead upstream itself; client entries recover through the client-track path.
+const SESSION_RESOLVE_TTL_MS = 30 * 60 * 1000;
+const sessionResolveCache = new Map<string, { at: number; data: PlayerResponse; fromClient: boolean }>();
+
+function sessionCachedResolve(videoId: string): { data: PlayerResponse; fromClient: boolean } | null {
+  const hit = sessionResolveCache.get(videoId);
+  if (!hit) return null;
+  if (Date.now() - hit.at >= SESSION_RESOLVE_TTL_MS) {
+    sessionResolveCache.delete(videoId);
+    return null;
+  }
+  return { data: hit.data, fromClient: hit.fromClient };
 }
 
 interface PlayerActions {
@@ -661,6 +693,26 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
   handoverRef.current = attemptRelayHandover;
 
+  // Latency: while a track plays, resolve the up-next track(s) on the phone so
+  // Next (or the background queue advance) starts from cache with zero network
+  // calls. Prefetch shares the resolve cache and in-flight dedupe, so it never
+  // duplicates a request the tap itself would make.
+  const prefetchUpNext = useCallback(() => {
+    const { queue: q, current: c } = stateRef.current;
+    if (!c) return;
+    const idx = q.findIndex((t) => t.id === c.id);
+    if (idx < 0) return;
+    const nextTrack = q[idx + 1];
+    if (nextTrack) prefetchClientInvidious(nextTrack.id);
+    const second = q[idx + 2];
+    if (second) {
+      window.setTimeout(() => {
+        // Only spend the request if the listener is still on the same track.
+        if (stateRef.current.current?.id === c.id) prefetchClientInvidious(second.id);
+      }, 1500);
+    }
+  }, []);
+
   // One similar-songs lookup; shared by the up-next weaving and the end-of-queue continuation.
   const radioItems = useCallback(async (trackId: string): Promise<Track[]> => {
     const res = await fetch(`/api/radio?v=${encodeURIComponent(trackId)}`);
@@ -685,6 +737,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         const nextQueue = [...q, ...fresh];
         setQueue(nextQueue);
         stateRef.current.queue = nextQueue;
+        prefetchUpNext();
         return fresh.length;
       } catch {
         radioForRef.current = null; // A failed fetch may be retried by a later trigger.
@@ -693,7 +746,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         radioBusyRef.current = false;
       }
     },
-    [radioItems],
+    [radioItems, prefetchUpNext],
   );
 
   // The heart of "up next should sound like this one": when a track starts, weave its similar
@@ -717,12 +770,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           const nextQueue = [...q.slice(0, idx + 1), ...fresh, ...q.slice(idx + 1)];
           setQueue(nextQueue);
           stateRef.current.queue = nextQueue;
+          prefetchUpNext();
         })
         .catch(() => {
           insertedForRef.current.delete(track.id); // A later play of this track may try again.
         });
     },
-    [radioItems],
+    [radioItems, prefetchUpNext],
   );
 
   // Prefetch the continuation while the last-but-one track is still playing, so the queue is
@@ -751,7 +805,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const wasPlaying = stateRef.current.playing || !audio.paused;
       if (rec.retries < 1) {
         rec.retries += 1;
-        const data = await resolveClientInvidious(track.id).catch(() => null);
+        const data = await resolveClientInvidious(track.id, { fresh: true }).catch(() => null);
         if (token !== loadTokenRef.current) return true;
         if (data?.audio) {
           setMeta(data);
@@ -836,10 +890,68 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       // asks the instance directly and the audio element plays the googlevideo URL itself (a
       // media element needs no CORS to play). Any failure falls through to the server chain
       // below, unchanged. Foreground video mode stays on the server chain (it needs HLS).
-      if (!(stateRef.current.mode === "video" && !hidden)) {
-        const clientData = await resolveClientInvidious(track.id).catch(() => null);
-        if (token !== loadTokenRef.current) return;
-        if (clientData?.audio) {
+      const videoForeground = stateRef.current.mode === "video" && !hidden;
+      let server: PlayerFetchResult | null = null;
+
+      if (!videoForeground) {
+        // Session cache first: a track already resolved this session replays
+        // with zero network calls.
+        const cached = sessionCachedResolve(track.id);
+        if (cached) {
+          clientTrackRef.current = cached.fromClient ? { trackId: track.id, retries: 0 } : null;
+          if (bgRetryRef.current.timer !== null) {
+            window.clearTimeout(bgRetryRef.current.timer);
+            bgRetryRef.current.timer = null;
+          }
+          bgRetryRef.current.attempts = 0;
+          setMeta(cached.data);
+          setDuration(cached.data.duration);
+          void fetchLyrics(token, cached.data.title, cached.data.author, cached.data.duration);
+          startAudio(cached.data, startAt, autoplay);
+          prefetchUpNext();
+          return;
+        }
+
+        // Race, don't queue: the phone resolve and the server chain run at the
+        // same time and the first playable answer wins; the loser is aborted.
+        // These used to run strictly in sequence, so a slow instance burned its
+        // whole timeout before the server even started — the "ages to play,
+        // and flaky" Sonu reported. Either route failing alone changes nothing:
+        // only when BOTH have failed does the embed fallback below engage.
+        const ctl = new AbortController();
+        const serverPromise = fetchPlayerData(track.id, ctl.signal);
+        const clientPromise = resolveClientInvidious(track.id).catch(() => null);
+        const outcome = await new Promise<
+          | { who: "client"; data: PlayerResponse }
+          | { who: "server" | "none"; result: PlayerFetchResult }
+        >((resolveRace) => {
+          let clientDone = false;
+          let serverResult: PlayerFetchResult | null = null;
+          clientPromise.then((clientData) => {
+            if (clientData?.audio) {
+              resolveRace({ who: "client", data: clientData });
+              return;
+            }
+            clientDone = true;
+            if (serverResult) resolveRace({ who: "none", result: serverResult });
+          });
+          void serverPromise.then((result) => {
+            serverResult = result;
+            if (result.ok && result.data?.audio) {
+              resolveRace({ who: "server", result });
+              return;
+            }
+            if (clientDone) resolveRace({ who: "none", result });
+          });
+        });
+        if (token !== loadTokenRef.current) {
+          ctl.abort();
+          return;
+        }
+        if (outcome.who === "client") {
+          ctl.abort(); // The server chain lost the race; stop paying for it.
+          const clientData = outcome.data;
+          sessionResolveCache.set(track.id, { at: Date.now(), data: clientData, fromClient: true });
           clientTrackRef.current = { trackId: track.id, retries: 0 };
           if (bgRetryRef.current.timer !== null) {
             window.clearTimeout(bgRetryRef.current.timer);
@@ -850,20 +962,23 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
           setDuration(clientData.duration);
           void fetchLyrics(token, clientData.title, clientData.author, clientData.duration);
           startAudio(clientData, startAt, autoplay);
+          prefetchUpNext();
           return;
+        }
+        server = outcome.result;
+        if (outcome.who === "server" && server.data) {
+          sessionResolveCache.set(track.id, { at: Date.now(), data: server.data, fromClient: false });
+        }
+      } else {
+        server = await fetchPlayerData(track.id);
+        if (token !== loadTokenRef.current) return;
+        if (server.ok && server.data?.audio) {
+          sessionResolveCache.set(track.id, { at: Date.now(), data: server.data, fromClient: false });
         }
       }
 
-      let res: Response | null = null;
-      let data: (PlayerResponse & { error?: string }) | null = null;
-      try {
-        res = await fetch(`/api/player?v=${encodeURIComponent(track.id)}`);
-        data = (await res.json()) as PlayerResponse & { error?: string };
-      } catch {
-        res = null;
-      }
-      if (token !== loadTokenRef.current) return;
-      if (res?.ok && data?.audio) {
+      const data = server?.data ?? null;
+      if (server?.ok && data?.audio) {
         if (bgRetryRef.current.timer !== null) {
           window.clearTimeout(bgRetryRef.current.timer);
           bgRetryRef.current.timer = null;
@@ -879,9 +994,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         } else {
           startAudio(data, startAt, autoplay);
         }
+        prefetchUpNext();
         return;
       }
-      if (!res || res.status >= 500) {
+      if (!server || server.status === null || server.status >= 500) {
         // The relay could not resolve this track: fall back to YouTube's embed so the song still
         // plays in the foreground, and keep retrying the relay — the embed can never play in the
         // background, so any later answer is worth taking (see scheduleRelayRetry).
@@ -918,7 +1034,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setPlaying(false);
       setError(data?.error ?? "This track could not be loaded.");
     },
-    [addRecent, destroyEmbed, destroyHls, ensureContinuationFor, fetchLyrics, insertSimilarsFor, scheduleRelayRetry, startAudio, startEmbed, startVideo, stopRelayRetry],
+    [addRecent, destroyEmbed, destroyHls, ensureContinuationFor, fetchLyrics, insertSimilarsFor, scheduleRelayRetry, startAudio, startEmbed, startVideo, stopRelayRetry, prefetchUpNext],
   );
 
   // MARK: navigation actions
@@ -1248,6 +1364,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
     setLiked(readList(LIKED_KEY));
     setRecent(readList(RECENT_KEY));
+    // Warm the Invidious instance list now so the first tap never pays for it.
+    warmClientInvidious();
     try {
       if (window.localStorage.getItem(AUTOPLAY_KEY) === "0") setAutoplay(false);
     } catch {

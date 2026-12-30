@@ -99,19 +99,32 @@ async function discoverInstances(): Promise<string[]> {
  */
 async function fetchInstanceJson(url: string, timeoutMs: number): Promise<unknown> {
   const headers = { "User-Agent": INVIDIOUS_USER_AGENT, Accept: "application/json", "Accept-Language": "en-US,en;q=0.9" };
-  const attempts: { route: string; timeout: number }[] = [
-    { route: url, timeout: Math.min(timeoutMs, 8000) },
-    { route: `https://r.jina.ai/${url}`, timeout: 15000 },
-    { route: `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`, timeout: 25000 },
-    { route: `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`, timeout: 25000 },
-    { route: `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`, timeout: 25000 },
-  ];
+  const tryRoute = async (route: string, timeout: number, signal?: AbortSignal): Promise<unknown> => {
+    const res = await fetch(route, {
+      headers,
+      signal: signal ?? AbortSignal.timeout(timeout),
+      cache: "no-store",
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return (await res.json()) as unknown;
+  };
+  // Phase 1: the direct route and the fastest relay RACE — first success wins and
+  // the loser is aborted. These used to run strictly sequentially, so a refused
+  // direct route burned its full timeout before the relay even started.
+  const controllers = [new AbortController(), new AbortController()];
+  const raced = await Promise.any([
+    tryRoute(url, Math.min(timeoutMs, 8000), controllers[0].signal),
+    tryRoute(`https://r.jina.ai/${url}`, 12000, controllers[1].signal),
+  ]).catch(() => null);
+  for (const c of controllers) c.abort(); // Loser's fetch stops here either way.
+  if (raced !== null) return raced;
+  // Phase 2: allorigins, two attempts at a shorter timeout (it intermittently 522s
+  // on a cold fetch and answers on retry). Three 25s attempts used to put a
+  // 75-second floor under every server-side resolve that reached this point.
   let lastError: Error | null = null;
-  for (const { route, timeout } of attempts) {
+  for (let i = 0; i < 2; i++) {
     try {
-      const res = await fetch(route, { headers, signal: AbortSignal.timeout(timeout), cache: "no-store" });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return (await res.json()) as unknown;
+      return await tryRoute(`https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`, 15000);
     } catch (error) {
       lastError = error instanceof Error ? error : new Error("request failed");
     }
@@ -127,20 +140,19 @@ async function fetchVideo(instance: string, videoId: string, timeoutMs: number):
   return data as InvidiousVideo;
 }
 
-/** Best audio/mp4 (AAC) format; webm/Opus is skipped even at higher bitrate — iPhone Safari cannot play it. */
+/**
+ * Start-fast audio/mp4 (AAC) format; webm/Opus is skipped even at higher bitrate —
+ * iPhone Safari cannot play it. Prefers the smallest tier at or above ~100 kbps
+ * (in practice the 128k stream) over a rare 256k tier that doubles time-to-first-byte.
+ */
 function pickMp4Audio(video: InvidiousVideo): AdaptiveFormat | null {
-  let best: AdaptiveFormat | null = null;
-  let bestBitrate = -1;
-  for (const format of video.adaptiveFormats ?? []) {
-    if (!format.url) continue;
-    if (!(format.type ?? "").startsWith("audio/mp4")) continue;
-    const bitrate = Number(format.bitrate) || 0;
-    if (!best || bitrate > bestBitrate) {
-      best = format;
-      bestBitrate = bitrate;
-    }
-  }
-  return best;
+  const usable = (video.adaptiveFormats ?? [])
+    .filter((f) => f.url && (f.type ?? "").startsWith("audio/mp4"))
+    .map((f) => ({ f, br: Number(f.bitrate) || 0 }));
+  if (usable.length === 0) return null;
+  const atOrAbove = usable.filter((x) => x.br >= 100_000).sort((a, b) => a.br - b.br);
+  if (atOrAbove.length > 0) return atOrAbove[0].f;
+  return usable.sort((a, b) => b.br - a.br)[0].f;
 }
 
 function absoluteUrl(instance: string, url: string): string {
