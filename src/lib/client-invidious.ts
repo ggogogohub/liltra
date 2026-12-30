@@ -1,4 +1,11 @@
+import { runCacheEpochPurge } from "./cache-epoch";
 import type { PlayerResponse } from "./types";
+
+// Force-clear BEFORE anything in this module can read the stored caches:
+// entries from older builds (dead stream URLs, retired instances) must never
+// be trusted by this build. Runs once, at module load; user data is untouched
+// (see cache-epoch.ts for exactly what is and isn't cleared).
+runCacheEpochPurge();
 
 /**
  * Client-side Invidious resolve — the twist (30 Dec).
@@ -277,6 +284,25 @@ export async function resolveClientInvidious(videoId: string, opts?: { fresh?: b
     });
   resolveInflight.set(videoId, promise);
   return promise;
+}
+
+/**
+ * Evict one track's cached resolve everywhere (memory + disk). Called the
+ * moment a cached stream URL errors on playback: a dead entry must never be
+ * handed out again — the next attempt re-resolves fresh instead of looping
+ * on the same dead URL tap after tap.
+ */
+export function evictCachedResolve(videoId: string): void {
+  resolveMem.delete(videoId);
+  try {
+    const disk = readResolveDisk();
+    if (videoId in disk) {
+      delete disk[videoId];
+      window.localStorage.setItem(RESOLVE_KEY, JSON.stringify(disk));
+    }
+  } catch {
+    // In-memory eviction already happened; disk is best-effort.
+  }
 }
 
 /** Fire-and-forget resolve so an upcoming track is already cached when tapped. */

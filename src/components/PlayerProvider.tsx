@@ -13,7 +13,7 @@ import {
   type RefObject,
 } from "react";
 
-import { getCachedClientResolve, prefetchClientInvidious, resolveClientInvidious, stopStreamWarmers, warmClientInvidious } from "@/lib/client-invidious";
+import { evictCachedResolve, getCachedClientResolve, prefetchClientInvidious, resolveClientInvidious, stopStreamWarmers, warmClientInvidious } from "@/lib/client-invidious";
 import { cleanAuthor, cleanTitle } from "@/lib/music";
 import type { Lyrics, PlayerResponse, Track } from "@/lib/types";
 
@@ -809,6 +809,9 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         const data = await resolveClientInvidious(track.id, { fresh: true }).catch(() => null);
         if (token !== loadTokenRef.current) return true;
         if (data?.audio) {
+          // Replace the (just-evicted) session entry with the fresh resolve,
+          // so the next tap starts from this URL, not a re-resolve or a corpse.
+          sessionResolveCache.set(track.id, { at: Date.now(), data, fromClient: true });
           setMeta(data);
           setDuration(data.duration);
           startAudio(data, at, wasPlaying);
@@ -821,6 +824,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         const data = (await res.json()) as PlayerResponse & { error?: string };
         if (token !== loadTokenRef.current) return true;
         if (res.ok && data?.audio) {
+          sessionResolveCache.set(track.id, { at: Date.now(), data, fromClient: false });
           setMeta(data);
           setDuration(data.duration);
           startAudio(data, at, wasPlaying);
@@ -1346,6 +1350,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         return;
       }
       if (switchingRef.current) return;
+      // POISONED-ENTRY DEFENCE: whatever URL just errored is dead — evict it
+      // from BOTH caches before any recovery runs, so neither the recovery nor
+      // the next tap can be handed the same dead URL again. Without this, a
+      // stale cached entry (e.g. written by an older build) failed every tap
+      // identically for the cache's whole TTL.
+      const failedId = stateRef.current.current?.id;
+      if (failedId) {
+        sessionResolveCache.delete(failedId);
+        evictCachedResolve(failedId);
+      }
       // A phone-resolved stream gets its recovery first: re-resolve once on the phone, then the
       // server chain — only if both fail does the listener see the error below.
       const clientRec = clientTrackRef.current;
