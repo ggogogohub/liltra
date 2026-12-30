@@ -13,6 +13,16 @@ import { resolvePlayer, type ResolvedPlayer } from "./innertube";
  * call — never pays the chain twice.
  */
 const CACHE_TTL_MS = 20 * 60 * 1000;
+/**
+ * Hard deadline for one /api/player answer. Measured live 30 Dec: a gated
+ * track's chain took 32s to fail (sequential relay retries + the InnerTube
+ * walk), and the player held its embed fallback hostage for the whole chain —
+ * a 28s spinner, then an embed too far from the tap to autoplay. The chain
+ * itself keeps running in the background past the deadline and still lands
+ * in the cache when it eventually answers, so nothing is wasted; the caller
+ * just stops waiting and engages its next route.
+ */
+const RESOLVE_DEADLINE_MS = 14000;
 const cache = new Map<string, { at: number; value: ResolvedPlayer }>();
 const inflight = new Map<string, Promise<ResolvedPlayer>>();
 
@@ -44,5 +54,10 @@ export async function resolveTrack(videoId: string): Promise<ResolvedPlayer> {
       if (inflight.get(videoId) === promise) inflight.delete(videoId);
     });
   inflight.set(videoId, promise);
-  return promise;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    setTimeout(() => reject(new Error("LOGIN_REQUIRED: resolve deadline exceeded")), RESOLVE_DEADLINE_MS);
+  });
+  // Promise.race keeps handlers on `promise`, so a late answer/rejection from
+  // the chain is never unhandled — and a late answer still fills the cache.
+  return Promise.race([promise, deadline]);
 }

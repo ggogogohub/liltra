@@ -259,6 +259,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   // Retries for a track that failed to resolve while the page was hidden (transient relay failures
   // must not stall a background queue until the listener opens the app again).
   const bgRetryRef = useRef<{ trackId: string; attempts: number; timer: number | null }>({ trackId: "", attempts: 0, timer: null });
+  // True while loadTrack's client/server race is still unresolved. While it is, an early-started
+  // embed (see the race deadline in loadTrack) may fail WITHOUT that failure becoming the track's
+  // visible error — a real audio route can still win, and only a total failure surfaces it.
+  const racePendingRef = useRef(false);
+  const embedEarlyErrorRef = useRef<string | null>(null);
+  // The track id the embed was last started for (this load), so loadTrack never starts it twice
+  // and knows to retire it when a real audio route wins after the deadline fired.
+  const embedStartedRef = useRef<string | null>(null);
   // The track currently playing from a client-side (phone-resolved) Invidious URL, and how many
   // times its stream has already been re-resolved after an error. Null for server-chain tracks.
   const clientTrackRef = useRef<{ trackId: string; retries: number; recovering?: boolean } | null>(null);
@@ -305,6 +313,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     stopEmbedTimers();
     stopRelayRetry();
     embedPendingRef.current = null;
+    embedStartedRef.current = null;
     const player = ytPlayerRef.current;
     if (ytReadyRef.current) {
       try {
@@ -547,14 +556,22 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             },
             onError: (event) => {
               stopEmbedTimers();
+              const message =
+                event.data === 101 || event.data === 150
+                  ? "The owner of this video does not allow playback outside YouTube. Try another track."
+                  : "YouTube could not play this video here. Try another track.";
+              if (racePendingRef.current) {
+                // The embed was only started early, as a deadline fallback, while the real
+                // audio routes are still racing. Its failure is NOT the track's verdict yet:
+                // record it and keep the loading state — loadTrack surfaces it only if every
+                // audio route fails too, and a route that wins later clears it by playing.
+                embedEarlyErrorRef.current = message;
+                return;
+              }
               switchingRef.current = false;
               setLoading(false);
               setPlaying(false);
-              setError(
-                event.data === 101 || event.data === 150
-                  ? "The owner of this video does not allow playback outside YouTube. Try another track."
-                  : "YouTube could not play this video here. Try another track.",
-              );
+              setError(message);
             },
           },
         });
@@ -581,6 +598,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setTime(startAt);
       setDuration(0);
       setEmbedActive(true);
+      embedStartedRef.current = trackId;
       const startSeconds = Math.max(0, startAt);
       const player = ytPlayerRef.current;
       if (player && ytReadyRef.current) {
@@ -845,6 +863,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const audio = audioRef.current;
       const video = videoRef.current;
       switchingRef.current = true;
+      racePendingRef.current = false;
+      embedEarlyErrorRef.current = null;
       stopRelayRetry();
       bgDroppedRef.current = false;
       setLoading(true);
@@ -935,6 +955,27 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         const ctl = new AbortController();
         const serverPromise = fetchPlayerData(track.id, ctl.signal);
         const clientPromise = resolveClientInvidious(track.id).catch(() => null);
+        // EMBED DEADLINE: the race used to hold the embed back until BOTH routes had
+        // settled — and the server chain can take 30s+ to fail (measured live: 32s for
+        // a gated track), so the listener stared at a spinner for the whole chain and
+        // the embed, when it finally started, was too far from the tap for the browser
+        // to let it autoplay (the Cruel Summer 28s-spinner-then-0:00 case). Now: if no
+        // audio route has answered within 5s, the embed starts IN PARALLEL and the
+        // race keeps running; a later audio answer retires the embed via the normal
+        // handover, and an embed failure while the race is pending is recorded, not
+        // shown (see the embed player's onError).
+        racePendingRef.current = true;
+        embedEarlyErrorRef.current = null;
+        let deadlineTimer: number | null = null;
+        if (!hidden) {
+          deadlineTimer = window.setTimeout(() => {
+            deadlineTimer = null;
+            if (token !== loadTokenRef.current) return;
+            if (embedStartedRef.current === track.id) return;
+            startEmbed(track.id, startAt, autoplay);
+            scheduleRelayRetry(token, track, 0);
+          }, 5000);
+        }
         const outcome = await new Promise<
           | { who: "client"; data: PlayerResponse }
           | { who: "server" | "none"; result: PlayerFetchResult }
@@ -958,12 +999,19 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             if (clientDone) resolveRace({ who: "none", result });
           });
         });
+        if (deadlineTimer !== null) {
+          window.clearTimeout(deadlineTimer);
+          deadlineTimer = null;
+        }
+        racePendingRef.current = false;
         if (token !== loadTokenRef.current) {
           ctl.abort();
           return;
         }
         if (outcome.who === "client") {
           ctl.abort(); // The server chain lost the race; stop paying for it.
+          // The deadline embed may already be running; the real audio route won, retire it.
+          if (embedStartedRef.current === track.id) destroyEmbed();
           const clientData = outcome.data;
           sessionResolveCache.set(track.id, { at: Date.now(), data: clientData, fromClient: true });
           clientTrackRef.current = { trackId: track.id, retries: 0 };
@@ -993,6 +1041,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
       const data = server?.data ?? null;
       if (server?.ok && data?.audio) {
+        // The deadline embed may already be running; the real audio route won, retire it.
+        if (embedStartedRef.current === track.id) destroyEmbed();
         if (bgRetryRef.current.timer !== null) {
           window.clearTimeout(bgRetryRef.current.timer);
           bgRetryRef.current.timer = null;
@@ -1015,8 +1065,26 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         // The relay could not resolve this track: fall back to YouTube's embed so the song still
         // plays in the foreground, and keep retrying the relay — the embed can never play in the
         // background, so any later answer is worth taking (see scheduleRelayRetry).
-        if (!hidden) startEmbed(track.id, startAt, autoplay);
         void fetchLyrics(token, track.title, track.author, 0);
+        if (!hidden && embedStartedRef.current === track.id) {
+          // The deadline already started this embed while the race was running.
+          if (embedEarlyErrorRef.current) {
+            // …and it already failed (e.g. embedding refused for this video). NOW it is
+            // the track's verdict — every audio route failed too — so surface it
+            // instead of leaving a spinner or a dead embed on screen.
+            const message = embedEarlyErrorRef.current;
+            destroyEmbed();
+            switchingRef.current = false;
+            setLoading(false);
+            setPlaying(false);
+            setError(message);
+            return;
+          }
+          // Still loading or already playing: it is in charge; the relay retry the
+          // deadline scheduled keeps trying to hand over to a background-safe stream.
+          return;
+        }
+        if (!hidden) startEmbed(track.id, startAt, autoplay);
         scheduleRelayRetry(token, track, 0);
         if (hidden) {
           // No gesture and no visible page: the embed cannot start either. Retry the resolve a

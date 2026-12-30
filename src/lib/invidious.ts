@@ -118,18 +118,11 @@ async function fetchInstanceJson(url: string, timeoutMs: number): Promise<unknow
   ]).catch(() => null);
   for (const c of controllers) c.abort(); // Loser's fetch stops here either way.
   if (raced !== null) return raced;
-  // Phase 2: allorigins, two attempts at a shorter timeout (it intermittently 522s
-  // on a cold fetch and answers on retry). Three 25s attempts used to put a
-  // 75-second floor under every server-side resolve that reached this point.
-  let lastError: Error | null = null;
-  for (let i = 0; i < 2; i++) {
-    try {
-      return await tryRoute(`https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`, 15000);
-    } catch (error) {
-      lastError = error instanceof Error ? error : new Error("request failed");
-    }
-  }
-  throw lastError ?? new Error("request failed");
+  // Phase 2: allorigins, ONE attempt at 10s (it intermittently 522s on a cold
+  // fetch). Two 15s attempts used to put a 30s+ floor under every server-side
+  // resolve that reached this point; resolve.ts now also caps the whole chain
+  // at 14s, so a slow relay tail must not eat the entire budget by itself.
+  return tryRoute(`https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`, 10000);
 }
 
 async function fetchVideo(instance: string, videoId: string, timeoutMs: number): Promise<InvidiousVideo> {
@@ -201,7 +194,7 @@ export async function resolveViaInvidious(videoId: string): Promise<ResolvedPlay
   for (const instance of instances.slice(0, MAX_RESOLVE_INSTANCES)) {
     const host = instance.replace(/^https?:\/\//, "");
     try {
-      const video = await fetchVideo(instance, videoId, 12000);
+      const video = await fetchVideo(instance, videoId, 10000);
       const audio = pickMp4Audio(video);
       const hlsUrl = video.hlsUrl ? absoluteUrl(instance, video.hlsUrl) : null;
       if (!audio?.url && !hlsUrl) {

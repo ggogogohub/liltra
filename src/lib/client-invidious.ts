@@ -126,7 +126,16 @@ interface ResolveEntry {
 }
 
 const resolveMem = new Map<string, ResolveEntry>();
-const resolveInflight = new Map<string, Promise<PlayerResponse | null>>();
+const resolveInflight = new Map<string, { at: number; promise: Promise<PlayerResponse | null> }>();
+/**
+ * An in-flight resolve older than this is treated as abandoned: a prefetch
+ * attempt started long ago (possibly on a dying connection) must never be
+ * the thing a tap waits on — the tap starts a FRESH attempt at top priority
+ * instead of consuming the stale one. Failures are never cached either way:
+ * resolveUncached's null is stored nowhere, and the in-flight entry is
+ * deleted the moment its promise settles.
+ */
+const STALE_INFLIGHT_MS = INSTANCE_TIMEOUT_MS * MAX_INSTANCES + 2000;
 
 /** googlevideo URLs carry their own expiry; stop trusting the cache shortly before it. */
 function expiryFor(url: string): number {
@@ -271,7 +280,7 @@ export async function resolveClientInvidious(videoId: string, opts?: { fresh?: b
       return cached;
     }
     const existing = resolveInflight.get(videoId);
-    if (existing) return existing;
+    if (existing && Date.now() - existing.at < STALE_INFLIGHT_MS) return existing.promise;
   }
   const promise = resolveUncached(videoId)
     .then((data) => {
@@ -280,9 +289,9 @@ export async function resolveClientInvidious(videoId: string, opts?: { fresh?: b
     })
     .catch(() => null)
     .finally(() => {
-      if (resolveInflight.get(videoId) === promise) resolveInflight.delete(videoId);
+      if (resolveInflight.get(videoId)?.promise === promise) resolveInflight.delete(videoId);
     });
-  resolveInflight.set(videoId, promise);
+  resolveInflight.set(videoId, { at: Date.now(), promise });
   return promise;
 }
 
