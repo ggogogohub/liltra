@@ -4,12 +4,20 @@ import type { Track } from "./types";
 // It is not a private credential; override with INNERTUBE_API_KEY if YouTube rotates it.
 const API_KEY = process.env.INNERTUBE_API_KEY || "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc";
 
+// Public key of YouTube's web clients, shipped in every youtube.com page. The embedded-player
+// clients are rejected with the app keys, so they carry this one instead.
+const WEB_API_KEY = process.env.INNERTUBE_WEB_API_KEY || "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
+
 interface ClientDef {
   name: string;
   id: string;
   version: string;
   ua: string;
   context: Record<string, unknown>;
+  /** API key override for clients YouTube only accepts under a different public key. */
+  key?: string;
+  /** Embedded-player clients: the request context must name the embedding page. */
+  embed?: boolean;
 }
 
 const ANDROID_VR: ClientDef = {
@@ -89,6 +97,43 @@ const ANDROID_APP: ClientDef = {
   },
 };
 
+// TV and web embedded players: YouTube serves these the same streams it serves the embed iframe,
+// and historically bot-gates them far less than the app clients from datacenter IPs. Their formats
+// are progressive (muxed) MP4, which an <audio> element plays fine.
+const TV_EMBEDDED: ClientDef = {
+  name: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+  id: "85",
+  version: "2.0",
+  ua: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (Sony, BRAVIA 4K GB ATV3, Wired)",
+  key: WEB_API_KEY,
+  embed: true,
+  context: {
+    client: {
+      clientName: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+      clientVersion: "2.0",
+      hl: "en",
+      gl: "US",
+    },
+  },
+};
+
+const WEB_EMBEDDED: ClientDef = {
+  name: "WEB_EMBEDDED_PLAYER",
+  id: "56",
+  version: "1.20240111.09.00",
+  ua: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+  key: WEB_API_KEY,
+  embed: true,
+  context: {
+    client: {
+      clientName: "WEB_EMBEDDED_PLAYER",
+      clientVersion: "1.20240111.09.00",
+      hl: "en",
+      gl: "US",
+    },
+  },
+};
+
 export const PLAYER_USER_AGENT = IOS_PRODUCER.ua;
 
 const SESSION_COOKIE = process.env.YOUTUBE_COOKIE?.trim() || "";
@@ -99,8 +144,13 @@ async function innertube(
   client: ClientDef,
   revalidate?: number,
 ): Promise<Record<string, unknown>> {
+  // Embedded-player clients must name the page that would embed them, or YouTube rejects the call.
+  let payload: unknown = body;
+  if (client.embed && isRecord(body) && isRecord(body.context)) {
+    payload = { ...body, context: { ...body.context, thirdParty: { embedUrl: "https://www.youtube.com" } } };
+  }
   const res = await fetch(
-    `https://youtubei.googleapis.com/youtubei/v1/${endpoint}?key=${API_KEY}&prettyPrint=false`,
+    `https://youtubei.googleapis.com/youtubei/v1/${endpoint}?key=${client.key ?? API_KEY}&prettyPrint=false`,
     {
       method: "POST",
       headers: {
@@ -112,7 +162,7 @@ async function innertube(
         // Optional operator-supplied session: YouTube bot-gates anonymous /player calls from many IPs.
         ...(endpoint === "player" && SESSION_COOKIE ? { Cookie: SESSION_COOKIE } : {}),
       },
-      body: JSON.stringify(body),
+      body: JSON.stringify(payload),
       signal: AbortSignal.timeout(12000),
       ...(revalidate !== undefined ? { next: { revalidate } } : { cache: "no-store" as const }),
     },
@@ -265,6 +315,8 @@ export interface ResolvedPlayer {
   audioUrl: string | null;
   hlsUrl: string | null;
   errorReason: string | null;
+  /** User-Agent of the client that minted the stream URLs; the relay fetches with the same one. */
+  ua: string;
 }
 
 interface Format {
@@ -320,10 +372,17 @@ interface ClientAttempt {
   allowProgressive: boolean;
 }
 
+// Order matters: every client that fails pushes the track onto the YouTube embed, which iOS
+// suspends in the background — so the walk starts with the clients YouTube gates least from
+// server IPs (ANDROID_VR answers watch-next from this network while the iOS/Android app clients
+// get a sign-in check) and ends with the embedded players as a last resort before the iframe.
 const ATTEMPTS: ClientAttempt[] = [
+  { client: ANDROID_VR, allowProgressive: true },
   { client: IOS_PRODUCER, allowProgressive: false },
   { client: IOS_APP, allowProgressive: false },
   { client: ANDROID_APP, allowProgressive: true },
+  { client: TV_EMBEDDED, allowProgressive: true },
+  { client: WEB_EMBEDDED, allowProgressive: true },
 ];
 
 export async function resolvePlayer(videoId: string): Promise<ResolvedPlayer> {
@@ -365,6 +424,7 @@ export async function resolvePlayer(videoId: string): Promise<ResolvedPlayer> {
           audioUrl,
           hlsUrl,
           errorReason: null,
+          ua: client.ua,
         };
       }
       failures.push(`${client.name}: ${statusText === "OK" ? "no playable audio stream" : str(status.reason) || statusText || "unavailable"}`);

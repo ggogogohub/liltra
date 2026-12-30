@@ -1,9 +1,9 @@
 import { PLAYER_USER_AGENT } from "./innertube";
 
-/** Headers googlevideo expects for URLs minted by the IOS_PRODUCER client. */
-export function upstreamHeaders(range?: string | null): HeadersInit {
+/** Headers googlevideo expects for stream URLs; the UA matches the client that minted the URL. */
+export function upstreamHeaders(range?: string | null, ua?: string | null): HeadersInit {
   const headers: Record<string, string> = {
-    "User-Agent": PLAYER_USER_AGENT,
+    "User-Agent": ua || PLAYER_USER_AGENT,
     "Accept-Encoding": "identity",
     Origin: "https://www.youtube.com",
     Referer: "https://www.youtube.com/",
@@ -12,9 +12,9 @@ export function upstreamHeaders(range?: string | null): HeadersInit {
   return headers;
 }
 
-export function fetchUpstream(url: string, range?: string | null, timeoutMs?: number): Promise<Response> {
+export function fetchUpstream(url: string, range?: string | null, timeoutMs?: number, ua?: string | null): Promise<Response> {
   return fetch(url, {
-    headers: upstreamHeaders(range),
+    headers: upstreamHeaders(range, ua),
     redirect: "follow",
     cache: "no-store",
     ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),

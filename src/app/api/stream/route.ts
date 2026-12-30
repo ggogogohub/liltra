@@ -15,11 +15,11 @@ export async function GET(request: Request) {
 
   let upstream: Response;
   try {
-    upstream = await fetchUpstream(payload.u, range);
+    upstream = await fetchUpstream(payload.u, range, undefined, payload.g);
     if (upstream.status === 403 || upstream.status === 410) {
       // Stream URLs are short-lived and IP-bound; re-resolve once and retry with the fresh URL.
       const fresh = await resolvePlayer(payload.v);
-      if (fresh.audioUrl) upstream = await fetchUpstream(fresh.audioUrl, range);
+      if (fresh.audioUrl) upstream = await fetchUpstream(fresh.audioUrl, range, undefined, fresh.ua);
     }
   } catch (error) {
     console.warn(`[stream] ${payload.v}: ${error instanceof Error ? error.message : String(error)}`);

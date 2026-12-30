@@ -26,8 +26,11 @@ const LEGACY_PREFIX = "ultra.";
 const MAX_RECENT = 40;
 
 // While a track is stuck on the YouTube embed (which iOS suspends in the background), the relay is retried
-// on this schedule; the moment it answers, playback hands over to the media element at the same position.
+// on this schedule, then every 30 s for as long as the embed stays in charge; the moment it answers,
+// playback hands over to the media element at the same position.
 const RELAY_RETRY_DELAYS_MS = [6000, 12000, 20000, 30000];
+const RELAY_RETRY_STEADY_MS = 30000;
+const RELAY_RETRY_MAX_ATTEMPTS = 40;
 
 // Minimal typings for the parts of the YouTube IFrame Player API used here.
 interface YTLoadArgs {
@@ -215,6 +218,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const resumeAtRef = useRef(0);
   const switchingRef = useRef(false);
   const relayRetryRef = useRef<number | null>(null);
+  const handoverBusyRef = useRef(false);
+  // Latest attemptRelayHandover, read by the embed player's callbacks (created before it exists).
+  const handoverRef = useRef<((token: number, track: Track) => Promise<boolean>) | null>(null);
+  // A background queue advance whose play() iOS refused; retried as soon as the page is visible again.
+  const resumeOnVisibleRef = useRef(false);
+  // Retries for a track that failed to resolve while the page was hidden (transient relay failures
+  // must not stall a background queue until the listener opens the app again).
+  const bgRetryRef = useRef<{ trackId: string; attempts: number; timer: number | null }>({ trackId: "", attempts: 0, timer: null });
   // True after the screen-lock handover dropped video to the audio stream, so foregrounding can restore video.
   const bgDroppedRef = useRef(false);
   const radioBusyRef = useRef(false);
@@ -310,6 +321,14 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       if (autoplay) {
         void audio.play().catch((err: unknown) => {
           if (err instanceof Error && err.name === "NotAllowedError") {
+            // A background queue advance iOS still refused: do not die silently — retry the moment
+            // the page is visible again (the element was unlocked by the first tap, so it can start).
+            if (document.visibilityState === "hidden") {
+              resumeOnVisibleRef.current = true;
+              switchingRef.current = false;
+              setLoading(false);
+              return;
+            }
             // iOS refused to start outside a tap: hand playback back to the embed that is already running.
             if (stateRef.current.embedActive && ytPlayerRef.current) {
               try {
@@ -463,6 +482,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                 setLoading(false);
                 setPlaying(true);
                 setError(null);
+                // The embed is audible, so the relay gets an immediate fresh chance to take over:
+                // every second on the embed is a second that dies when the screen locks.
+                const embedTrack = stateRef.current.current;
+                if (embedTrack && handoverRef.current) void handoverRef.current(loadTokenRef.current, embedTrack);
                 if (embedGiveUpRef.current !== null) {
                   window.clearTimeout(embedGiveUpRef.current);
                   embedGiveUpRef.current = null;
@@ -551,6 +574,20 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   // which the embed never can on iOS. Returns true when the handover was started.
   const attemptRelayHandover = useCallback(
     async (token: number, track: Track): Promise<boolean> => {
+      if (!stateRef.current.embedActive || handoverBusyRef.current) return false;
+      handoverBusyRef.current = true;
+      try {
+        return await runRelayHandover(token, track);
+      } finally {
+        handoverBusyRef.current = false;
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  const runRelayHandover = useCallback(
+    async (token: number, track: Track): Promise<boolean> => {
       if (!stateRef.current.embedActive) return false;
       let res: Response | null = null;
       let data: (PlayerResponse & { error?: string }) | null = null;
@@ -599,7 +636,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const scheduleRelayRetry = useCallback(
     (token: number, track: Track, attempt: number) => {
       stopRelayRetry();
-      if (attempt >= RELAY_RETRY_DELAYS_MS.length) return;
+      // Never give up while the embed is in charge: it cannot play in the background, so a relay
+      // that answers minutes later is still the difference between music and silence after a lock.
+      if (attempt > RELAY_RETRY_MAX_ATTEMPTS) return;
+      const delay = attempt < RELAY_RETRY_DELAYS_MS.length ? RELAY_RETRY_DELAYS_MS[attempt] : RELAY_RETRY_STEADY_MS;
       relayRetryRef.current = window.setTimeout(() => {
         relayRetryRef.current = null;
         if (token !== loadTokenRef.current || !stateRef.current.embedActive) return;
@@ -608,10 +648,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             scheduleRelayRetry(token, track, attempt + 1);
           }
         });
-      }, RELAY_RETRY_DELAYS_MS[attempt]);
+      }, delay);
     },
     [attemptRelayHandover, stopRelayRetry],
   );
+
+  handoverRef.current = attemptRelayHandover;
 
   // One similar-songs lookup; shared by the up-next weaving and the end-of-queue continuation.
   const radioItems = useCallback(async (trackId: string): Promise<Track[]> => {
@@ -724,15 +766,20 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       ensureContinuationFor(track);
       insertSimilarsFor(track);
 
-      // Phones get YouTube's player first, created inside the tap itself: iOS only lets media start
-      // with sound while the user gesture is still active, so waiting for the relay first costs a tap.
-      // The audio element is unlocked in the same tap so the relay can take over (and keep playing in
-      // the background) once /api/player answers.
+      // The relay's direct stream is the ONLY source that keeps playing with the screen locked, so
+      // it always gets the first chance — on phones too. The earlier embed-first order put every
+      // track on the YouTube iframe until the relay answered: iOS suspends that iframe the moment
+      // the screen locks, and the handover restarted the track from the beginning. Instead the
+      // audio element is unlocked inside the tap (a 20 ms silent clip), which is what lets its
+      // play() succeed when the relay answers a moment later. The embed is now only the fallback
+      // for tracks the relay cannot resolve at all.
       const touch = isTouchDevice();
-      if (touch) {
-        startEmbed(track.id, startAt, autoplay);
-        if (audio) unlockAudio(audio);
-      }
+      const hidden = document.visibilityState === "hidden";
+      if (touch && audio) unlockAudio(audio);
+      // A track starting while the page is hidden (the queue advancing in the background) must
+      // land on the audio element even in Video mode — a hidden <video> is suspended by iOS.
+      // Foregrounding then restores the picture via the visibility handler.
+      if (hidden && stateRef.current.mode === "video") bgDroppedRef.current = true;
 
       let res: Response | null = null;
       let data: (PlayerResponse & { error?: string }) | null = null;
@@ -744,19 +791,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
       if (token !== loadTokenRef.current) return;
       if (res?.ok && data?.audio) {
+        if (bgRetryRef.current.timer !== null) {
+          window.clearTimeout(bgRetryRef.current.timer);
+          bgRetryRef.current.timer = null;
+        }
+        bgRetryRef.current.attempts = 0;
         setMeta(data);
         setDuration(data.duration);
         void fetchLyrics(token, data.title, data.author, data.duration);
-        // Silence the embed that started on the tap; it is stopped for good once the relay is playing
-        // (see onPlaying) or resumed if the relay is refused.
-        if (stateRef.current.embedActive) {
-          try {
-            ytPlayerRef.current?.pauseVideo();
-          } catch {
-            // Embed still loading; it will be stopped when the relay starts.
-          }
-        }
-        if (stateRef.current.mode === "video" && data.hls) {
+        if (stateRef.current.mode === "video" && data.hls && !hidden) {
           const started = await startVideo(data, startAt, autoplay);
           if (token !== loadTokenRef.current) return;
           if (!started) startAudio(data, startAt, autoplay);
@@ -766,13 +809,37 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         return;
       }
       if (!res || res.status >= 500) {
-        if (!touch) startEmbed(track.id, startAt, autoplay);
+        // The relay could not resolve this track: fall back to YouTube's embed so the song still
+        // plays in the foreground, and keep retrying the relay — the embed can never play in the
+        // background, so any later answer is worth taking (see scheduleRelayRetry).
+        if (!hidden) startEmbed(track.id, startAt, autoplay);
         void fetchLyrics(token, track.title, track.author, 0);
-        // The embed cannot play in the background, so keep asking the relay; it often answers a little later.
         scheduleRelayRetry(token, track, 0);
+        if (hidden) {
+          // No gesture and no visible page: the embed cannot start either. Retry the resolve a
+          // few times in the background — a transient relay failure must not stall the queue —
+          // and if it still fails, the foreground retry picks this track up when the app reopens.
+          resumeOnVisibleRef.current = true;
+          switchingRef.current = false;
+          setLoading(false);
+          const bg = bgRetryRef.current;
+          if (bg.trackId !== track.id) {
+            bg.trackId = track.id;
+            bg.attempts = 0;
+          }
+          if (bg.attempts < 3 && bg.timer === null) {
+            bg.attempts += 1;
+            bg.timer = window.setTimeout(() => {
+              bg.timer = null;
+              if (document.visibilityState === "hidden" && stateRef.current.current?.id === track.id && !stateRef.current.playing) {
+                void loadTrack(track, true, 0);
+              }
+            }, 5000 * bg.attempts);
+          }
+        }
         return;
       }
-      if (touch) destroyEmbed();
+      destroyEmbed();
       switchingRef.current = false;
       setLoading(false);
       setPlaying(false);
@@ -1102,7 +1169,13 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     // Phones start the YouTube player inside the tap, so the player is built ahead of time.
     if (isTouchDevice()) ensureEmbedPlayer();
 
+    // Unlock the audio element on the very first tap anywhere, so a deferred play() (relay
+    // answering after the tap, or a background queue advance) is allowed by iOS from then on.
+    const unlockOnTap = () => unlockAudio(audio);
+    window.addEventListener("pointerdown", unlockOnTap, { once: true });
+
     return () => {
+      window.removeEventListener("pointerdown", unlockOnTap);
       audio.pause();
       audio.removeEventListener("loadedmetadata", onLoadedMetadata);
       audio.removeEventListener("playing", onPlaying);
@@ -1313,6 +1386,19 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         }
         return;
       }
+      // Back in the foreground: pick up anything a background advance could not start.
+      if (resumeOnVisibleRef.current) {
+        resumeOnVisibleRef.current = false;
+        const audio = audioRef.current;
+        if (!stateRef.current.embedActive && audio && audio.src && !audio.src.startsWith("data:")) {
+          void audio.play().catch(() => {
+            // Still refused; the visible error state and the play button take it from here.
+          });
+        } else if (!stateRef.current.embedActive) {
+          const track = stateRef.current.current;
+          if (track) void loadTrack(track, true, stateRef.current.time);
+        }
+      }
       if (bgDroppedRef.current) {
         bgDroppedRef.current = false;
         const data = stateRef.current.meta;
@@ -1327,9 +1413,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         if (track) void attemptRelayHandover(loadTokenRef.current, track);
       }
     };
+    // pageshow covers the bfcache restore path, where visibilitychange may not fire on iOS.
+    const onPageShow = () => {
+      if (document.visibilityState !== "visible") return;
+      onVisibility();
+    };
     document.addEventListener("visibilitychange", onVisibility);
-    return () => document.removeEventListener("visibilitychange", onVisibility);
-  }, [attemptRelayHandover, startAudio, startVideo]);
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pageshow", onPageShow);
+    };
+  }, [attemptRelayHandover, loadTrack, startAudio, startVideo]);
 
   const actions = useMemo<PlayerActions>(
     () => ({

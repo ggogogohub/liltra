@@ -9,6 +9,8 @@ export interface StreamPayload {
   v: string;
   /** Set on the HLS master manifest token so a blocked master can be re-resolved. */
   m?: boolean;
+  /** User-Agent of the InnerTube client that minted `u`; the relay fetches upstream with it. */
+  g?: string;
 }
 
 function secret(): string {

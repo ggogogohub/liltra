@@ -24,9 +24,9 @@ export async function GET(request: Request) {
       duration: player.duration,
       isLive: player.isLive,
       audio: player.audioUrl
-        ? { url: `/api/stream?t=${signPayload({ u: player.audioUrl, k: "a", v: player.id })}` }
+        ? { url: `/api/stream?t=${signPayload({ u: player.audioUrl, k: "a", v: player.id, g: player.ua })}` }
         : null,
-      hls: player.hlsUrl ? { url: `/api/hls?t=${signPayload({ u: player.hlsUrl, k: "h", v: player.id, m: true })}` } : null,
+      hls: player.hlsUrl ? { url: `/api/hls?t=${signPayload({ u: player.hlsUrl, k: "h", v: player.id, m: true, g: player.ua })}` } : null,
       lyrics: { synced: null, plain: null, source: null },
     };
     return NextResponse.json(payload, { headers: { "Cache-Control": "no-store" } });
