@@ -8,6 +8,10 @@ const API_KEY = process.env.INNERTUBE_API_KEY || "AIzaSyB-63vPrdThhKuerbB2N_l7Kw
 // clients are rejected with the app keys, so they carry this one instead.
 const WEB_API_KEY = process.env.INNERTUBE_WEB_API_KEY || "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
 
+// Public key of YouTube's Android apps. Android clients presented the iOS app's key until now;
+// a key/client mismatch is itself a bot signal, so Android clients carry their own platform key.
+const ANDROID_API_KEY = process.env.INNERTUBE_ANDROID_API_KEY || "AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w";
+
 interface ClientDef {
   name: string;
   id: string;
@@ -25,6 +29,7 @@ const ANDROID_VR: ClientDef = {
   id: "28",
   version: "1.60.19",
   ua: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12; en_US; Quest 3 Build/SQ3A.220605.009.A1) gzip",
+  key: ANDROID_API_KEY,
   context: {
     client: {
       clientName: "ANDROID_VR",
@@ -84,6 +89,7 @@ const ANDROID_APP: ClientDef = {
   id: "3",
   version: "21.26.364",
   ua: "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip",
+  key: ANDROID_API_KEY,
   context: {
     client: {
       clientName: "ANDROID",
@@ -128,6 +134,45 @@ const WEB_EMBEDDED: ClientDef = {
     client: {
       clientName: "WEB_EMBEDDED_PLAYER",
       clientVersion: "1.20240111.09.00",
+      hl: "en",
+      gl: "US",
+    },
+  },
+};
+
+// The music apps: for music videos these are one more door when the general clients are gated.
+const ANDROID_MUSIC: ClientDef = {
+  name: "ANDROID_MUSIC",
+  id: "21",
+  version: "8.06.54",
+  ua: "com.google.android.apps.youtube.music/8.06.54 (Linux; U; Android 14; en_US; Pixel 8) gzip",
+  key: ANDROID_API_KEY,
+  context: {
+    client: {
+      clientName: "ANDROID_MUSIC",
+      clientVersion: "8.06.54",
+      androidSdkVersion: 34,
+      osName: "Android",
+      osVersion: "14",
+      hl: "en",
+      gl: "US",
+    },
+  },
+};
+
+const IOS_MUSIC: ClientDef = {
+  name: "IOS_MUSIC",
+  id: "26",
+  version: "7.06.5",
+  ua: "com.google.ios.youtubemusic/7.06.5 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+  context: {
+    client: {
+      clientName: "IOS_MUSIC",
+      clientVersion: "7.06.5",
+      deviceMake: "Apple",
+      deviceModel: "iPhone16,2",
+      osName: "iPhone",
+      osVersion: "18.3.2.22D82",
       hl: "en",
       gl: "US",
     },
@@ -381,12 +426,26 @@ const ATTEMPTS: ClientAttempt[] = [
   { client: IOS_PRODUCER, allowProgressive: false },
   { client: IOS_APP, allowProgressive: false },
   { client: ANDROID_APP, allowProgressive: true },
+  { client: ANDROID_MUSIC, allowProgressive: true },
+  { client: IOS_MUSIC, allowProgressive: false },
   { client: TV_EMBEDDED, allowProgressive: true },
   { client: WEB_EMBEDDED, allowProgressive: true },
 ];
 
 export async function resolvePlayer(videoId: string): Promise<ResolvedPlayer> {
   const failures: string[] = [];
+  // YouTube's bot check is intermittent per request, not a hard wall: a client refused on the
+  // first walk sometimes answers on an immediate second one, so the whole walk runs twice
+  // before the track is given up to the embed.
+  for (let walk = 0; walk < 2; walk++) {
+    if (walk > 0) await new Promise((resolve) => setTimeout(resolve, 1000));
+    const found = await resolvePlayerOnce(videoId, failures);
+    if (found) return found;
+  }
+  throw new Error(failures.join(" / ") || "Video unavailable.");
+}
+
+async function resolvePlayerOnce(videoId: string, failures: string[]): Promise<ResolvedPlayer | null> {
   for (const { client, allowProgressive } of ATTEMPTS) {
     try {
       const data = await innertube(
@@ -432,5 +491,5 @@ export async function resolvePlayer(videoId: string): Promise<ResolvedPlayer> {
       failures.push(`${client.name}: ${error instanceof Error ? error.message : "request failed"}`);
     }
   }
-  throw new Error(failures.join(" / ") || "Video unavailable.");
+  return null;
 }
