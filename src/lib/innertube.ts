@@ -371,6 +371,8 @@ export interface ResolvedPlayer {
   errorReason: string | null;
   /** User-Agent of the client that minted the stream URLs; the relay fetches with the same one. */
   ua: string;
+  /** Which door resolved the track, for server logs: "invidious:<host>" or "innertube:<client>". */
+  source?: string;
 }
 
 interface Format {
@@ -493,6 +495,7 @@ async function resolvePlayerOnce(videoId: string, failures: string[]): Promise<R
           hlsUrl,
           errorReason: null,
           ua: client.ua,
+          source: `innertube:${client.name}`,
         };
       }
       failures.push(`${client.name}: ${statusText === "OK" ? "no playable audio stream" : str(status.reason) || statusText || "unavailable"}`);

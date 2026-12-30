@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 
-import { resolvePlayer } from "@/lib/innertube";
-import { signPayload } from "@/lib/token";
+import { resolveTrack } from "@/lib/resolve";
+import { hostAllowFor, signPayload } from "@/lib/token";
 import type { PlayerResponse } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -15,7 +15,7 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: "Invalid video id." }, { status: 400 });
   }
   try {
-    const player = await resolvePlayer(videoId);
+    const player = await resolveTrack(videoId);
     const payload: PlayerResponse = {
       id: player.id,
       title: player.title,
@@ -24,9 +24,11 @@ export async function GET(request: Request) {
       duration: player.duration,
       isLive: player.isLive,
       audio: player.audioUrl
-        ? { url: `/api/stream?t=${signPayload({ u: player.audioUrl, k: "a", v: player.id, g: player.ua })}` }
+        ? { url: `/api/stream?t=${signPayload({ u: player.audioUrl, k: "a", v: player.id, g: player.ua, h: hostAllowFor(player.audioUrl) })}` }
         : null,
-      hls: player.hlsUrl ? { url: `/api/hls?t=${signPayload({ u: player.hlsUrl, k: "h", v: player.id, m: true, g: player.ua })}` } : null,
+      hls: player.hlsUrl
+        ? { url: `/api/hls?t=${signPayload({ u: player.hlsUrl, k: "h", v: player.id, m: true, g: player.ua, h: hostAllowFor(player.hlsUrl) })}` }
+        : null,
       lyrics: { synced: null, plain: null, source: null },
     };
     return NextResponse.json(payload, { headers: { "Cache-Control": "no-store" } });

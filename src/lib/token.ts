@@ -11,6 +11,12 @@ export interface StreamPayload {
   m?: boolean;
   /** User-Agent of the InnerTube client that minted `u`; the relay fetches upstream with it. */
   g?: string;
+  /**
+   * Exact host allowed for `u` when it is not a googlevideo URL — Invidious manifests live on
+   * the instance's own host. Safe because only this server can sign a token: an outside party
+   * cannot mint a token naming a host of their choosing.
+   */
+  h?: string;
 }
 
 function secret(): string {
@@ -35,6 +41,28 @@ export function isAllowedUpstream(url: string): boolean {
   }
 }
 
+/** Host a signed token may name as its one non-googlevideo upstream (Invidious instance host). */
+export function hostAllowFor(url: string): string | undefined {
+  if (isAllowedUpstream(url)) return undefined;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" ? parsed.hostname : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function payloadUpstreamAllowed(parsed: StreamPayload): boolean {
+  if (isAllowedUpstream(parsed.u)) return true;
+  if (!parsed.h) return false;
+  try {
+    const url = new URL(parsed.u);
+    return url.protocol === "https:" && url.hostname === parsed.h;
+  } catch {
+    return false;
+  }
+}
+
 export function signPayload(payload: StreamPayload): string {
   const body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
   return `${body}.${signature(body)}`;
@@ -50,7 +78,7 @@ export function verifyToken(token: string | null): StreamPayload | null {
   if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null;
   try {
     const parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as StreamPayload;
-    if (!parsed || typeof parsed.u !== "string" || !isAllowedUpstream(parsed.u)) return null;
+    if (!parsed || typeof parsed.u !== "string" || !payloadUpstreamAllowed(parsed)) return null;
     if (parsed.k !== "a" && parsed.k !== "h") return null;
     return parsed;
   } catch {

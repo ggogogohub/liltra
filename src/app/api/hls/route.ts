@@ -1,5 +1,5 @@
-import { resolvePlayer } from "@/lib/innertube";
-import { signPayload, verifyToken } from "@/lib/token";
+import { resolveTrack } from "@/lib/resolve";
+import { hostAllowFor, signPayload, verifyToken } from "@/lib/token";
 import { fetchUpstream, isManifest, passthroughHeaders, rewriteManifest } from "@/lib/upstream";
 
 export const runtime = "nodejs";
@@ -18,7 +18,7 @@ export async function GET(request: Request) {
     // Playlists are needed in full; segments honour the browser's byte range like any static file.
     upstream = await fetchUpstream(payload.u, isManifest(payload.u, null) ? null : range, isManifest(payload.u, null) ? 15000 : undefined, payload.g);
     if ((upstream.status === 403 || upstream.status === 410) && payload.m) {
-      const fresh = await resolvePlayer(payload.v);
+      const fresh = await resolveTrack(payload.v);
       if (fresh.hlsUrl) upstream = await fetchUpstream(fresh.hlsUrl, null, 15000, fresh.ua);
     }
   } catch (error) {
@@ -34,7 +34,7 @@ export async function GET(request: Request) {
   if (isManifest(upstream.url || payload.u, contentType)) {
     const text = await upstream.text();
     const rewritten = rewriteManifest(text, upstream.url || payload.u, payload.v, (url, videoId) =>
-      `/api/hls?t=${signPayload({ u: url, k: "h", v: videoId, g: payload.g })}`,
+      `/api/hls?t=${signPayload({ u: url, k: "h", v: videoId, g: payload.g, h: hostAllowFor(url) ?? payload.h })}`,
     );
     return new Response(rewritten, {
       status: 200,

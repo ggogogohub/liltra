@@ -1,4 +1,4 @@
-import { resolvePlayer } from "@/lib/innertube";
+import { resolveTrack } from "@/lib/resolve";
 import { verifyToken } from "@/lib/token";
 import { fetchUpstream, passthroughHeaders } from "@/lib/upstream";
 
@@ -17,8 +17,9 @@ export async function GET(request: Request) {
   try {
     upstream = await fetchUpstream(payload.u, range, undefined, payload.g);
     if (upstream.status === 403 || upstream.status === 410) {
-      // Stream URLs are short-lived and IP-bound; re-resolve once and retry with the fresh URL.
-      const fresh = await resolvePlayer(payload.v);
+      // Stream URLs are short-lived and IP-bound; re-resolve once (Invidious chain first)
+      // and retry with the fresh URL.
+      const fresh = await resolveTrack(payload.v);
       if (fresh.audioUrl) upstream = await fetchUpstream(fresh.audioUrl, range, undefined, fresh.ua);
     }
   } catch (error) {
