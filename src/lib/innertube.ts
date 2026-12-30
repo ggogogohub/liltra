@@ -1,4 +1,5 @@
 import type { Track } from "./types";
+import { getTrendingViaDataApi, searchVideosViaDataApi } from "./youtube-data";
 
 // Public YouTube web client key (same one shipped in the original app's RemoteConfigDefaults.plist).
 // It is not a private credential; override with INNERTUBE_API_KEY if YouTube rotates it.
@@ -316,11 +317,19 @@ const HOME_TTL = 1800;
 const SEARCH_TTL = 900;
 
 export async function getHomeFeed(): Promise<Track[]> {
+  // First source: YouTube Data API v3 mostPopular, when the operator has set YOUTUBE_DATA_API_KEY.
+  // Null (no key / quota / any failure) falls back silently to InnerTube below.
+  const viaDataApi = await getTrendingViaDataApi(24, HOME_TTL);
+  if (viaDataApi) return viaDataApi;
   const data = await innertube("browse", { context: ANDROID_VR.context, browseId: "FEwhat_to_watch" }, ANDROID_VR, HOME_TTL);
   return parseFeed(data, 24);
 }
 
 export async function searchVideos(query: string, limit = 28): Promise<Track[]> {
+  // First source: YouTube Data API v3 search, when YOUTUBE_DATA_API_KEY is set.
+  // Playback resolution is unaffected — the Data API returns no streams, resolvePlayer stays InnerTube.
+  const viaDataApi = await searchVideosViaDataApi(query, limit, SEARCH_TTL);
+  if (viaDataApi) return viaDataApi;
   const data = await innertube("search", { context: ANDROID_VR.context, query }, ANDROID_VR, SEARCH_TTL);
   return parseFeed(data, limit);
 }
