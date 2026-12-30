@@ -13,6 +13,7 @@ import {
   type RefObject,
 } from "react";
 
+import { resolveClientInvidious } from "@/lib/client-invidious";
 import { cleanAuthor, cleanTitle } from "@/lib/music";
 import type { Lyrics, PlayerResponse, Track } from "@/lib/types";
 
@@ -226,6 +227,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   // Retries for a track that failed to resolve while the page was hidden (transient relay failures
   // must not stall a background queue until the listener opens the app again).
   const bgRetryRef = useRef<{ trackId: string; attempts: number; timer: number | null }>({ trackId: "", attempts: 0, timer: null });
+  // The track currently playing from a client-side (phone-resolved) Invidious URL, and how many
+  // times its stream has already been re-resolved after an error. Null for server-chain tracks.
+  const clientTrackRef = useRef<{ trackId: string; retries: number; recovering?: boolean } | null>(null);
+  // Latest client-track recovery, read by the audio element's error listener (created before it exists).
+  const clientRecoveryRef = useRef<((token: number) => Promise<boolean>) | null>(null);
   // True after the screen-lock handover dropped video to the audio stream, so foregrounding can restore video.
   const bgDroppedRef = useRef(false);
   const radioBusyRef = useRef(false);
@@ -732,6 +738,48 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     [fetchContinuation],
   );
 
+  // A client-resolved stream died (googlevideo URLs expire): re-resolve on the phone once and
+  // resume at the saved position; if that fails too, fall back to the server chain for this track.
+  // Returns false only when every route failed, so the caller can show the usual error.
+  const recoverClientTrack = useCallback(
+    async (token: number): Promise<boolean> => {
+      const track = stateRef.current.current;
+      const audio = audioRef.current;
+      const rec = clientTrackRef.current;
+      if (!track || !audio || !rec || rec.trackId !== track.id) return false;
+      const at = Number.isFinite(audio.currentTime) && audio.currentTime > 0 ? audio.currentTime : stateRef.current.time;
+      const wasPlaying = stateRef.current.playing || !audio.paused;
+      if (rec.retries < 1) {
+        rec.retries += 1;
+        const data = await resolveClientInvidious(track.id).catch(() => null);
+        if (token !== loadTokenRef.current) return true;
+        if (data?.audio) {
+          setMeta(data);
+          setDuration(data.duration);
+          startAudio(data, at, wasPlaying);
+          return true;
+        }
+      }
+      clientTrackRef.current = null;
+      try {
+        const res = await fetch(`/api/player?v=${encodeURIComponent(track.id)}`);
+        const data = (await res.json()) as PlayerResponse & { error?: string };
+        if (token !== loadTokenRef.current) return true;
+        if (res.ok && data?.audio) {
+          setMeta(data);
+          setDuration(data.duration);
+          startAudio(data, at, wasPlaying);
+          return true;
+        }
+      } catch {
+        // Every route failed; the error listener shows the standard message.
+      }
+      return false;
+    },
+    [startAudio],
+  );
+  clientRecoveryRef.current = recoverClientTrack;
+
   const loadTrack = useCallback(
     async (track: Track, autoplay: boolean, startAt = 0) => {
       const token = ++loadTokenRef.current;
@@ -761,6 +809,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       setMeta(null);
       setLyrics(null);
       stateRef.current.meta = null;
+      clientTrackRef.current = null;
       setCurrent(track);
       addRecent(track);
       ensureContinuationFor(track);
@@ -780,6 +829,30 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       // land on the audio element even in Video mode — a hidden <video> is suspended by iOS.
       // Foregrounding then restores the picture via the visibility handler.
       if (hidden && stateRef.current.mode === "video") bgDroppedRef.current = true;
+
+      // The twist: resolve on the phone first. Every server in the chain sits on an address
+      // YouTube or the Invidious instance's front door gates; the listener's own connection is
+      // not gated, and the instance answers browsers cross-origin. So in audio mode the browser
+      // asks the instance directly and the audio element plays the googlevideo URL itself (a
+      // media element needs no CORS to play). Any failure falls through to the server chain
+      // below, unchanged. Foreground video mode stays on the server chain (it needs HLS).
+      if (!(stateRef.current.mode === "video" && !hidden)) {
+        const clientData = await resolveClientInvidious(track.id).catch(() => null);
+        if (token !== loadTokenRef.current) return;
+        if (clientData?.audio) {
+          clientTrackRef.current = { trackId: track.id, retries: 0 };
+          if (bgRetryRef.current.timer !== null) {
+            window.clearTimeout(bgRetryRef.current.timer);
+            bgRetryRef.current.timer = null;
+          }
+          bgRetryRef.current.attempts = 0;
+          setMeta(clientData);
+          setDuration(clientData.duration);
+          void fetchLyrics(token, clientData.title, clientData.author, clientData.duration);
+          startAudio(clientData, startAt, autoplay);
+          return;
+        }
+      }
 
       let res: Response | null = null;
       let data: (PlayerResponse & { error?: string }) | null = null;
@@ -1147,6 +1220,21 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         return;
       }
       if (switchingRef.current) return;
+      // A phone-resolved stream gets its recovery first: re-resolve once on the phone, then the
+      // server chain — only if both fail does the listener see the error below.
+      const clientRec = clientTrackRef.current;
+      if (clientRec && !clientRec.recovering && stateRef.current.current && clientRec.trackId === stateRef.current.current.id && clientRecoveryRef.current) {
+        clientRec.recovering = true;
+        setLoading(true);
+        void clientRecoveryRef.current(loadTokenRef.current).then((recovered) => {
+          if (clientTrackRef.current === clientRec) clientRec.recovering = false;
+          if (recovered) return;
+          setLoading(false);
+          setPlaying(false);
+          setError("Audio playback failed. Tap retry.");
+        });
+        return;
+      }
       setLoading(false);
       setPlaying(false);
       setError("Audio playback failed. Tap retry.");
