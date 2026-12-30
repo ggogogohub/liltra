@@ -285,3 +285,66 @@ export function prefetchClientInvidious(videoId: string): void {
     // Prefetch failure is invisible; the tap runs the normal chain.
   });
 }
+
+/**
+ * Synchronous cache read for the tap path: a hit lets loadTrack set src and
+ * call play() in the tap's own task, with no await and no network in between.
+ */
+export function getCachedClientResolve(videoId: string): PlayerResponse | null {
+  return getCachedResolve(videoId);
+}
+
+// MARK: byte warming
+
+/**
+ * Byte warming: a detached media element loads the head of a resolved stream
+ * through the SAME media loader the real player uses, so the first bytes sit
+ * in the browser HTTP cache when the tap comes. fetch() cannot do this job —
+ * googlevideo sends no CORS header on stream responses, so page fetch is
+ * refused; a media element needs no CORS to load. (iOS may defer preload on
+ * detached elements until a gesture; there this is a harmless no-op and the
+ * resolve cache alone still makes the tap network-free on the resolve side.)
+ *
+ * Bounded hard: at most 2 warmers alive, 12 streams warmed per session, and
+ * each warmer is released as soon as it can play (head fetched) — warming
+ * must never compete with audible playback, so startAudio stops them all.
+ */
+const MAX_WARMERS = 2;
+const MAX_WARMED = 12;
+const warmedUrls = new Set<string>();
+const liveWarmers = new Map<HTMLAudioElement, () => void>();
+
+export function warmStream(url: string): void {
+  if (typeof document === "undefined") return;
+  if (!url.startsWith("https://")) return;
+  if (warmedUrls.has(url) || warmedUrls.size >= MAX_WARMED) return;
+  if (liveWarmers.size >= MAX_WARMERS) return;
+  warmedUrls.add(url);
+  const el = document.createElement("audio");
+  el.preload = "auto";
+  el.muted = true;
+  const release = () => {
+    if (!liveWarmers.delete(el)) return;
+    el.removeAttribute("src");
+    try {
+      el.load();
+    } catch {
+      // Element already detached; nothing to release.
+    }
+  };
+  liveWarmers.set(el, release);
+  el.addEventListener("canplay", () => window.setTimeout(release, 1500), { once: true });
+  el.addEventListener("error", release, { once: true });
+  window.setTimeout(release, 20000);
+  el.src = url;
+  try {
+    el.load();
+  } catch {
+    release();
+  }
+}
+
+/** Real playback is starting: warmers must not compete with it for bandwidth. */
+export function stopStreamWarmers(): void {
+  for (const release of [...liveWarmers.values()]) release();
+}

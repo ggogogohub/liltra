@@ -1,8 +1,9 @@
 "use client";
 
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 
 import { cleanAuthor, cleanTitle } from "@/lib/music";
+import { observeForPrefetch } from "@/lib/render-prefetch";
 import type { Shelf as ShelfData } from "@/lib/shelves";
 import type { Track } from "@/lib/types";
 import { Equalizer, Icons } from "./icons";
@@ -21,11 +22,24 @@ interface TrackCardProps {
   onPlay: () => void;
 }
 
+/** Resolve-on-render: a rendered track starts resolving its stream in the background (see render-prefetch). */
+function usePrefetchRef<T extends HTMLElement>(trackId: string) {
+  const ref = useRef<T | null>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    return observeForPrefetch(el, trackId);
+  }, [trackId]);
+  return ref;
+}
+
 export function TrackCard({ track, kind, active, playing, onPlay }: TrackCardProps) {
   const live = active && playing;
   const view = displayTrack(track);
+  const prefRef = usePrefetchRef<HTMLButtonElement>(track.id);
   return (
     <button
+      ref={prefRef}
       type="button"
       className="track-card"
       data-kind={kind}
@@ -86,34 +100,64 @@ export function TrackGrid({ items }: { items: Track[] }) {
   );
 }
 
+function TrackRow({
+  track,
+  index,
+  numbered,
+  active,
+  playing,
+  onPlay,
+}: {
+  track: Track;
+  index: number;
+  numbered: boolean;
+  active: boolean;
+  playing: boolean;
+  onPlay: () => void;
+}) {
+  const view = displayTrack(track);
+  const prefRef = usePrefetchRef<HTMLButtonElement>(track.id);
+  return (
+    <li>
+      <button
+        ref={prefRef}
+        type="button"
+        className="row"
+        data-active={active}
+        onClick={onPlay}
+        aria-current={active ? "true" : undefined}
+      >
+        <span className="sr-only">Play </span>
+        <span className="row-index">{active && playing ? <Equalizer /> : numbered ? index + 1 : null}</span>
+        <span className="row-art">
+          <img src={track.thumbnail} alt="" loading="lazy" decoding="async" width={128} height={72} />
+        </span>
+        <span className="row-text">
+          <span className="row-title">{view.title}</span>
+          <span className="row-author">{view.author}</span>
+        </span>
+        <span className="row-dur">{active ? (playing ? "Playing" : "Paused") : track.durationText}</span>
+      </button>
+    </li>
+  );
+}
+
 export function TrackList({ items, numbered = false }: { items: Track[]; numbered?: boolean }) {
   const { currentId, playing, play } = useTrackPlayer();
   return (
     <ul className="list">
       {items.map((track, i) => {
         const active = currentId === track.id;
-        const view = displayTrack(track);
         return (
-          <li key={track.id}>
-            <button
-              type="button"
-              className="row"
-              data-active={active}
-              onClick={() => play(items, i)}
-              aria-current={active ? "true" : undefined}
-            >
-              <span className="sr-only">Play </span>
-              <span className="row-index">{active && playing ? <Equalizer /> : numbered ? i + 1 : null}</span>
-              <span className="row-art">
-                <img src={track.thumbnail} alt="" loading="lazy" decoding="async" width={128} height={72} />
-              </span>
-              <span className="row-text">
-                <span className="row-title">{view.title}</span>
-                <span className="row-author">{view.author}</span>
-              </span>
-              <span className="row-dur">{active ? (playing ? "Playing" : "Paused") : track.durationText}</span>
-            </button>
-          </li>
+          <TrackRow
+            key={track.id}
+            track={track}
+            index={i}
+            numbered={numbered}
+            active={active}
+            playing={playing}
+            onPlay={() => play(items, i)}
+          />
         );
       })}
     </ul>
@@ -167,10 +211,11 @@ export function Shelf({ shelf }: { shelf: ShelfData }) {
 export function Featured({ items }: { items: Track[] }) {
   const { actions } = usePlayer();
   const track = items[0];
+  const prefRef = usePrefetchRef<HTMLButtonElement>(track?.id ?? "");
   if (!track) return null;
   const view = displayTrack(track);
   return (
-    <button type="button" className="featured" onClick={() => actions.playQueue(items, 0)}>
+    <button ref={prefRef} type="button" className="featured" onClick={() => actions.playQueue(items, 0)}>
       <span className="sr-only">Play </span>
       <img className="featured-art" src={track.thumbnail} alt="" decoding="async" width={720} height={450} />
       <span className="featured-scrim" aria-hidden="true" />

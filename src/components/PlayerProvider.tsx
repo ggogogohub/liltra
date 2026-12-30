@@ -13,7 +13,7 @@ import {
   type RefObject,
 } from "react";
 
-import { prefetchClientInvidious, resolveClientInvidious, warmClientInvidious } from "@/lib/client-invidious";
+import { getCachedClientResolve, prefetchClientInvidious, resolveClientInvidious, stopStreamWarmers, warmClientInvidious } from "@/lib/client-invidious";
 import { cleanAuthor, cleanTitle } from "@/lib/music";
 import type { Lyrics, PlayerResponse, Track } from "@/lib/types";
 
@@ -353,6 +353,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       }
       sourceRef.current = "audio";
       setVideoShowing(false);
+      stopStreamWarmers();
       resumeAtRef.current = startAt;
       audio.src = data.audio.url;
       audio.load();
@@ -894,10 +895,19 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       let server: PlayerFetchResult | null = null;
 
       if (!videoForeground) {
-        // Session cache first: a track already resolved this session replays
-        // with zero network calls.
-        const cached = sessionCachedResolve(track.id);
+        // THE BINDING FIX: resolution is bound to RENDER, not to the tap (see
+        // render-prefetch). Lists resolve their tracks as they render, so by
+        // tap time the stream URL is normally already in a cache. Both cache
+        // reads below are SYNCHRONOUS — no await sits between the tap and
+        // startAudio on this path, so src is set and play() is called inside
+        // the tap's own task, like the track was waiting for the click.
+        const sessionHit = sessionCachedResolve(track.id);
+        const clientHit = sessionHit ? null : getCachedClientResolve(track.id);
+        const cached = sessionHit ?? (clientHit?.audio ? { data: clientHit, fromClient: true } : null);
         if (cached) {
+          if (!sessionHit) {
+            sessionResolveCache.set(track.id, { at: Date.now(), data: cached.data, fromClient: true });
+          }
           clientTrackRef.current = cached.fromClient ? { trackId: track.id, retries: 0 } : null;
           if (bgRetryRef.current.timer !== null) {
             window.clearTimeout(bgRetryRef.current.timer);
