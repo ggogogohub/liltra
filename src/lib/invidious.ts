@@ -18,7 +18,7 @@ const FALLBACK_INSTANCES = ["https://yt.chocolatemoo53.com"];
 
 const INSTANCES_URL = "https://api.invidious.io/instances.json";
 const LIST_TTL_MS = 3 * 60 * 60 * 1000;
-const RANK_TTL_MS = 30 * 60 * 1000;
+const RANK_TTL_MS = 2 * 60 * 60 * 1000;
 const PROBE_VIDEO_ID = "dQw4w9WgXcQ";
 const MAX_RESOLVE_INSTANCES = 3;
 
@@ -91,17 +91,25 @@ async function discoverInstances(): Promise<string[]> {
 /**
  * Fetch one API URL from an instance. Direct first; if the instance's front door
  * refuses this server's address (the proven instance 403s Vercel IPs at Cloudflare
- * while answering other networks), retry through the allorigins raw relay, whose
- * egress the instance does answer. Only the small JSON goes via the relay — stream
- * bytes are fetched by /api/stream straight from googlevideo, never proxied.
+ * while answering other networks), fall back to public relays whose egress the
+ * instance does answer: r.jina.ai, then allorigins (which intermittently 522s on
+ * a cold fetch and answers on retry, so it gets three attempts). Only the small
+ * JSON goes via a relay — stream bytes are fetched by /api/stream straight from
+ * googlevideo, never proxied.
  */
 async function fetchInstanceJson(url: string, timeoutMs: number): Promise<unknown> {
   const headers = { "User-Agent": INVIDIOUS_USER_AGENT, Accept: "application/json", "Accept-Language": "en-US,en;q=0.9" };
-  const routes = [url, `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`];
+  const attempts: { route: string; timeout: number }[] = [
+    { route: url, timeout: Math.min(timeoutMs, 8000) },
+    { route: `https://r.jina.ai/${url}`, timeout: 15000 },
+    { route: `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`, timeout: 25000 },
+    { route: `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`, timeout: 25000 },
+    { route: `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`, timeout: 25000 },
+  ];
   let lastError: Error | null = null;
-  for (const route of routes) {
+  for (const { route, timeout } of attempts) {
     try {
-      const res = await fetch(route, { headers, signal: AbortSignal.timeout(timeoutMs), cache: "no-store" });
+      const res = await fetch(route, { headers, signal: AbortSignal.timeout(timeout), cache: "no-store" });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return (await res.json()) as unknown;
     } catch (error) {
@@ -149,6 +157,12 @@ function absoluteUrl(instance: string, url: string): string {
 export async function rankedInstances(): Promise<string[]> {
   if (rankCache && Date.now() - rankCache.at < RANK_TTL_MS) return rankCache.instances;
   const discovered = await discoverInstances();
+  // With only one or two candidates there is nothing to rank; probing them here
+  // would just pay the relay's cold-fetch cost twice per cold start.
+  if (discovered.length <= 2) {
+    rankCache = { at: Date.now(), instances: discovered };
+    return discovered;
+  }
   const probeSet = discovered.slice(0, 6);
   const probed: { uri: string; ms: number }[] = [];
   await Promise.all(

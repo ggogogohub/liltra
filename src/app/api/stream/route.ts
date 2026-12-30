@@ -4,6 +4,7 @@ import { fetchUpstream, passthroughHeaders } from "@/lib/upstream";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 300;
 
 /** Same-origin byte-range relay for the audio-only MP4 stream. */
 export async function GET(request: Request) {

@@ -4,6 +4,7 @@ import { fetchUpstream, isManifest, passthroughHeaders, rewriteManifest } from "
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 300;
 
 /** Relays the HLS master/variant playlists (rewritten to stay on this origin) and media segments. */
 export async function GET(request: Request) {

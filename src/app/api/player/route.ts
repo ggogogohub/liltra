@@ -6,6 +6,7 @@ import type { PlayerResponse } from "@/lib/types";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 300;
 
 const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
 
